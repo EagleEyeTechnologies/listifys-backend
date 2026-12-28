@@ -37,6 +37,15 @@ function trimEnv(value?: string) {
 }
 
 export async function connectRedis(): Promise<void> {
+  await connectRedisBackend();
+  if (env.NODE_ENV === "production" && backend === "memory") {
+    throw new Error(
+      "Redis is required in production (OTP, sessions and refresh tokens). Set UPSTASH_REDIS_REST_URL/TOKEN or REDIS_URL.",
+    );
+  }
+}
+
+async function connectRedisBackend(): Promise<void> {
   const restUrl = trimEnv(env.UPSTASH_REDIS_REST_URL);
   const restToken = trimEnv(env.UPSTASH_REDIS_REST_TOKEN);
   const redisUrl = trimEnv(env.REDIS_URL);
@@ -91,7 +100,7 @@ export function redisBackend(): Backend {
   return backend;
 }
 
-/** TCP ioredis client (BullMQ). Null when only Upstash REST is available. */
+/** TCP ioredis client. Null when only Upstash REST is available. */
 export function getRedis(): Redis | null {
   return backend === "ioredis" && redisAvailable ? redis : null;
 }

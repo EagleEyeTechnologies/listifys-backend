@@ -6,10 +6,10 @@ New Express + TypeScript backend. Leaves `version-1/server` (legacy JS API) unto
 
 - Express 4 + TypeScript (strict)
 - MongoDB / Mongoose — unified `listings` + `users`
-- Redis (optional in dev) — OTP + refresh tokens
-- BullMQ — email + listing side-effect queues
+- Redis (optional in dev, required in production; Upstash REST or `REDIS_URL`) — OTP, sessions, rate limits
+- Background jobs run in the API process (notifications, account deletions, premium/campaign expiry)
 - Meilisearch listing search (optional; falls back to MongoDB)
-- S3 presign (mock when AWS env missing)
+- S3 uploads through the API (`/api/media/upload`)
 
 ## Quick start
 
@@ -22,12 +22,6 @@ npm run dev
 ```
 
 API listens on **:5001** by default (legacy server uses :5000).
-
-Optional worker (needs Redis):
-
-```bash
-npm run dev:worker
-```
 
 Seed sample listings:
 

@@ -50,11 +50,7 @@ export function eventExtrasOf(listing: ListingLike): Record<string, unknown> {
 
 export function eventTiers(listing: ListingLike): TicketTier[] {
   const event = eventExtrasOf(listing);
-  const raw = Array.isArray(event.tickets)
-    ? event.tickets
-    : Array.isArray(event.ticketTiers)
-      ? event.ticketTiers
-      : [];
+  const raw = Array.isArray(event.tickets) ? event.tickets : [];
   const base = Number(listing.price || 0);
   return raw
     .map((row, i) => {
@@ -62,10 +58,10 @@ export function eventTiers(listing: ListingLike): TicketTier[] {
       const price = t.price == null || t.price === "" ? base : Number(t.price);
       return {
         id: String(t.id || `tier-${i}`),
-        name: String(t.name || t.title || "General Pass").trim() || "General Pass",
+        name: String(t.name || "General Pass").trim() || "General Pass",
         price: Number.isFinite(price) && price > 0 ? price : 0,
-        desc: String(t.desc || t.description || ""),
-        quantity: positiveInt(t.quantity ?? t.total),
+        desc: String(t.desc || ""),
+        quantity: positiveInt(t.quantity),
       };
     })
     .filter((t) => t.name);
@@ -98,21 +94,10 @@ async function soldByTier(listingId: mongoose.Types.ObjectId) {
   return { map, total };
 }
 
-/** Event cap. Older listings stored only a remaining count, so rebuild the original cap from it. */
-function totalCap(event: Record<string, unknown>, sold: number): number | null {
-  const explicit = positiveInt(event.ticketsTotal);
-  if (explicit) return explicit;
-  if (event.ticketsTotal === undefined) {
-    const legacyLeft = positiveInt(event.ticketsAvailable);
-    if (legacyLeft) return legacyLeft + sold;
-  }
-  return null;
-}
-
 export async function computeInventory(listing: ListingLike): Promise<EventInventory> {
   const event = eventExtrasOf(listing);
   const { map, total: sold } = await soldByTier(listing._id);
-  const total = totalCap(event, sold);
+  const total = positiveInt(event.ticketsTotal);
   const left = total == null ? null : Math.max(0, total - sold);
   const tiers = eventTiers(listing).map((tier) => {
     const tierSold = map.get(tier.id) || 0;

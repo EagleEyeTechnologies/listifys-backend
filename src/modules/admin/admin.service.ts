@@ -230,14 +230,33 @@ export const patchAdminUserSchema = z.object({
   isActive: z.boolean().optional(),
 });
 
-export async function patchAdminUser(id: string, body: z.infer<typeof patchAdminUserSchema>) {
+export async function patchAdminUser(
+  id: string,
+  body: z.infer<typeof patchAdminUserSchema>,
+  actor: { isOwner?: boolean; userId?: string } = {},
+) {
   if (!mongoose.isValidObjectId(id)) {
     throw new AppError(400, "Invalid user id", "VALIDATION_ERROR");
   }
   const user = await User.findById(id);
   if (!user) throw new AppError(404, "User not found", "NOT_FOUND");
+  if (actor.userId && actor.userId === id) {
+    throw new AppError(400, "You can't change your own account status", "VALIDATION_ERROR");
+  }
+  const email = String(user.email || "").toLowerCase();
+  const { isOwnerEmail } = await import("../../config/env.js");
+  const { AdminAccount } = await import("./adminAccount.model.js");
+  const isAdminUser =
+    isOwnerEmail(email) || Boolean(email && (await AdminAccount.exists({ email, isActive: true })));
+  if (isAdminUser && !actor.isOwner) {
+    throw new AppError(403, "Only owners can change admin accounts", "FORBIDDEN");
+  }
   if (typeof body.isActive === "boolean") user.isActive = body.isActive;
   await user.save();
+  if (user.isActive === false) {
+    const { revokeAllLoginSessions } = await import("../auth/loginActivity.js");
+    await revokeAllLoginSessions(id).catch(() => undefined);
+  }
   return {
     id: user._id.toString(),
     isActive: user.isActive,
@@ -468,21 +487,43 @@ export async function patchAdminListing(id: string, body: z.infer<typeof patchAd
   const listing = await Listing.findById(id);
   if (!listing) throw new AppError(404, "Listing not found", "NOT_FOUND");
 
-  if (body.status !== undefined) listing.status = body.status;
+  if (body.status !== undefined) {
+    listing.status = body.status;
+    listing.moderationHold = body.status === "paused" || body.status === "removed";
+  }
   if (body.title !== undefined) listing.title = body.title;
   if (body.description !== undefined) listing.description = body.description;
-  if (body.category !== undefined) listing.category = body.category;
+  if (body.category !== undefined && body.category !== listing.category) {
+    if (listing.category === "events") {
+      const { EventBooking } = await import("../event-tickets/eventBooking.model.js");
+      if (await EventBooking.exists({ listingId: listing._id })) {
+        throw new AppError(
+          400,
+          "This event has bookings, so its category can't be changed",
+          "VALIDATION_ERROR",
+        );
+      }
+    }
+    const { sanitizeListingExtras } = await import("../listings/listingExtras.js");
+    listing.category = body.category;
+    listing.extras = sanitizeListingExtras(
+      body.category,
+      (listing.extras || {}) as Record<string, unknown>,
+    );
+  }
   if (body.subcategory !== undefined) listing.subcategory = body.subcategory;
   if (body.subSubcategory !== undefined) {
     listing.subSubcategory = body.subSubcategory;
   }
   if (body.intent !== undefined) listing.intent = body.intent;
   if (body.price !== undefined) listing.price = body.price;
-  if (body.currency !== undefined) listing.currency = body.currency;
   if (body.condition !== undefined) listing.condition = body.condition;
   if (body.location !== undefined) listing.location = body.location;
   if (body.city !== undefined) listing.city = body.city;
   if (body.countryCode !== undefined) listing.countryCode = body.countryCode;
+  // Currency always follows the listing's market.
+  listing.currency =
+    listing.countryCode === "US" ? "USD" : listing.countryCode === "CA" ? "CAD" : "INR";
   if (body.featured !== undefined) listing.featured = body.featured;
   if (body.images !== undefined) listing.images = body.images;
 
@@ -945,17 +986,44 @@ export async function refundAdminPayment(id: string) {
   if (payment.status !== "succeeded") {
     throw new AppError(400, "Only successful payments can be refunded", "VALIDATION_ERROR");
   }
+  // Claim the refund so two admins clicking at once can't refund twice.
+  const lockCutoff = new Date(Date.now() - 5 * 60_000);
+  const locked = await Payment.findOneAndUpdate(
+    {
+      _id: payment._id,
+      status: "succeeded",
+      $or: [
+        { "metadata.refundLockAt": { $exists: false } },
+        { "metadata.refundLockAt": { $lt: lockCutoff } },
+      ],
+    },
+    { $set: { "metadata.refundLockAt": new Date() } },
+    { new: true },
+  );
+  if (!locked) {
+    throw new AppError(409, "A refund for this payment is already in progress", "CONFLICT");
+  }
   if (payment.provider === "mock") {
     payment.status = "refunded";
     payment.refundedAt = new Date();
     await payment.save();
   } else {
     const { refundProviderPayment } = await import("../payments/payments.service.js");
-    await refundProviderPayment({
-      provider: String(payment.provider || ""),
-      providerPaymentId: payment.providerPaymentId || "",
-      amountMinor: payment.totalMinor,
-    });
+    if (payment.purpose === "event_ticket") {
+      const { reverseRouteTransferForRefund } =
+        await import("../event-tickets/eventPayout.service.js");
+      await reverseRouteTransferForRefund(payment, payment.totalMinor);
+    }
+    try {
+      await refundProviderPayment({
+        provider: String(payment.provider || ""),
+        providerPaymentId: payment.providerPaymentId || "",
+        amountMinor: payment.totalMinor,
+      });
+    } catch (err) {
+      await Payment.updateOne({ _id: payment._id }, { $unset: { "metadata.refundLockAt": 1 } });
+      throw err;
+    }
     payment.status = "refunded";
     payment.refundedAt = new Date();
     await payment.save();

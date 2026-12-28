@@ -36,7 +36,7 @@ premiumRouter.get(
           taxDisplay: formatPremiumMinor(plan.taxMinor, plan.currency),
           totalDisplay: formatPremiumMinor(plan.totalMinor, plan.currency),
         },
-        payments: paymentConfigFor(req.countryCode),
+        payments: await paymentConfigFor(req.countryCode),
       },
     });
   }),
@@ -72,7 +72,7 @@ premiumRouter.post(
   requireAuth,
   asyncHandler(async (req, res) => {
     const plan = getPremiumPlan(req.countryCode);
-    const cfg = paymentConfigFor(req.countryCode);
+    const cfg = await paymentConfigFor(req.countryCode);
     if (!cfg.provider) {
       throw new AppError(
         503,
@@ -131,10 +131,8 @@ premiumRouter.post(
       plan,
       provider: "stripe",
       providerPaymentId: intent.id,
-      providerClientSecret: intent.client_secret || "",
     });
     payment.providerPaymentId = intent.id;
-    payment.providerClientSecret = intent.client_secret || "";
     await payment.save();
 
     res.json({

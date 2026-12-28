@@ -9,7 +9,7 @@ paymentsRouter.get(
   asyncHandler(async (req, res) => {
     res.json({
       success: true,
-      data: paymentConfigFor(req.countryCode),
+      data: await paymentConfigFor(req.countryCode),
     });
   }),
 );

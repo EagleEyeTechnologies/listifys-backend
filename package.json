@@ -6,10 +6,8 @@
   "main": "dist/index.js",
   "scripts": {
     "dev": "npx tsx watch src/index.ts",
-    "dev:worker": "npx tsx watch src/worker.ts",
     "build": "tsc -p tsconfig.json",
     "start": "node dist/index.js",
-    "start:worker": "node dist/worker.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "eslint src --max-warnings 0",
     "lint:fix": "eslint src --fix",
@@ -48,7 +46,6 @@
     "@types/node": "^22.10.5",
     "@upstash/redis": "^1.38.4",
     "argon2": "^0.44.0",
-    "bullmq": "^5.34.5",
     "compression": "^1.8.1",
     "cookie-parser": "^1.4.7",
     "cors": "^2.8.5",

@@ -99,7 +99,7 @@ On Amplify (website) environment:
 NEXT_PUBLIC_API_URL=https://api.listifys.com
 NEXT_PUBLIC_SITE_URL=https://next.listifys.com
 NEXT_PUBLIC_ALLOW_MOCKS=false
-NEXT_PUBLIC_S3_BUCKET_URL=https://listys.s3.eu-north-1.amazonaws.com
+NEXT_PUBLIC_S3_BUCKET_URL=https://media.listifys.com
 ```
 
 On EC2 `.env.production`:

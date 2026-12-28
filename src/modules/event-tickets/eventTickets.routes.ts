@@ -189,6 +189,12 @@ const payoutProfileSchema = z.discriminatedUnion("method", [
     accountHolderName: z.string().min(2).max(120),
     accountNumber: z.string().min(6).max(20),
     ifsc: z.string().min(4).max(20),
+    pan: z.string().max(10).optional(),
+    kycPhone: z.string().max(20).optional(),
+    street: z.string().max(255).optional(),
+    city: z.string().max(80).optional(),
+    state: z.string().max(80).optional(),
+    postalCode: z.string().max(10).optional(),
   }),
 ]);
 
@@ -201,6 +207,26 @@ eventTicketsRouter.put(
       throw new AppError(400, "Invalid payout details", "VALIDATION_ERROR", parsed.error.flatten());
     }
     const data = await updateOrganizerPayoutProfile(String(req.userId), parsed.data);
+    res.json({ success: true, data });
+  }),
+);
+
+eventTicketsRouter.post(
+  "/organizer/stripe-connect/onboard",
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const { startOrganizerStripeOnboarding } = await import("./eventPayout.service.js");
+    const data = await startOrganizerStripeOnboarding(String(req.userId), req.countryCode);
+    res.json({ success: true, data });
+  }),
+);
+
+eventTicketsRouter.post(
+  "/organizer/stripe-connect/refresh",
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const { refreshOrganizerStripeConnect } = await import("./eventPayout.service.js");
+    const data = await refreshOrganizerStripeConnect(String(req.userId));
     res.json({ success: true, data });
   }),
 );
@@ -308,7 +334,7 @@ eventTicketsRouter.post(
     }
 
     const currency = (listing.currency || "USD").toUpperCase();
-    const cfg = paymentConfigFor(
+    const cfg = await paymentConfigFor(
       paymentCountryForCharge(currency, listing.countryCode, req.countryCode),
     );
     if (!cfg.provider) {
@@ -387,7 +413,6 @@ eventTicketsRouter.post(
       countryCode: req.countryCode,
       provider: "stripe",
       providerPaymentId: intent.id,
-      providerClientSecret: intent.client_secret || "",
     });
     if (result.free) {
       res.json({
@@ -397,7 +422,6 @@ eventTicketsRouter.post(
       return;
     }
     result.payment.providerPaymentId = intent.id;
-    result.payment.providerClientSecret = intent.client_secret || "";
     await result.payment.save();
 
     res.json({

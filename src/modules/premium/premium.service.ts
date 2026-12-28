@@ -1,5 +1,6 @@
 import { SellerSubscription } from "./sellerSubscription.model.js";
 import { Payment } from "../payments/payment.model.js";
+import { claimPaymentSuccess } from "../payments/claimPayment.js";
 import { User } from "../users/user.model.js";
 import { AppError } from "../../utils/AppError.js";
 import { logger } from "../../utils/logger.js";
@@ -22,7 +23,9 @@ async function syncUserPremium(userId: string, patch: Record<string, unknown>) {
 export function publicPremiumStatus(user: InstanceType<typeof User> | null) {
   const sp = (user as { sellerPremium?: Record<string, unknown> } | null)?.sellerPremium || {};
   const status = String(sp.status || "none");
-  const active = isActiveStatus(status);
+  const periodEnd = sp.currentPeriodEnd ? new Date(sp.currentPeriodEnd as string | Date) : null;
+  // Don't wait for the expiry job: a lapsed period is never active.
+  const active = isActiveStatus(status) && !(periodEnd && periodEnd.getTime() <= Date.now());
   return {
     status,
     active,
@@ -105,7 +108,6 @@ export async function createPendingPremiumCheckout(input: {
   provider: "razorpay" | "stripe";
   providerOrderId?: string;
   providerPaymentId?: string;
-  providerClientSecret?: string;
 }) {
   const current = await getPremiumStatus(input.userId);
   if (current.active && current.status === "active") {
@@ -147,7 +149,6 @@ export async function createPendingPremiumCheckout(input: {
     planDays: input.plan.days,
     providerOrderId: input.providerOrderId || "",
     providerPaymentId: input.providerPaymentId || "",
-    providerClientSecret: input.providerClientSecret || "",
   });
 
   sub.paymentId = payment._id;
@@ -156,19 +157,15 @@ export async function createPendingPremiumCheckout(input: {
 }
 
 export async function activatePremiumFromPayment(paymentId: string) {
-  const payment = await Payment.findById(paymentId);
-  if (!payment) throw new AppError(404, "Payment not found", "NOT_FOUND");
-
-  if (payment.status === "succeeded") {
-    const existing = payment.subscriptionId
-      ? await SellerSubscription.findById(payment.subscriptionId)
+  const payment = await claimPaymentSuccess(paymentId);
+  if (!payment) {
+    const current = await Payment.findById(paymentId);
+    if (!current) throw new AppError(404, "Payment not found", "NOT_FOUND");
+    const existing = current.subscriptionId
+      ? await SellerSubscription.findById(current.subscriptionId)
       : null;
-    return { payment, subscription: existing, already: true as const };
+    return { payment: current, subscription: existing, already: true as const };
   }
-
-  payment.status = "succeeded";
-  payment.succeededAt = new Date();
-  await payment.save();
 
   const sub = payment.subscriptionId
     ? await SellerSubscription.findById(payment.subscriptionId)
@@ -188,6 +185,11 @@ export async function activatePremiumFromPayment(paymentId: string) {
   sub.activatedAt = start;
   sub.freeBoostsRemaining = sub.freeBoostsPerMonth;
   await sub.save();
+  // The trial (or an older plan) ends now — otherwise its expiry would switch Premium off.
+  await SellerSubscription.updateMany(
+    { userId: sub.userId, _id: { $ne: sub._id }, status: { $in: ["trialing", "active"] } },
+    { $set: { status: "cancelled" } },
+  );
 
   await syncUserPremium(sub.userId.toString(), {
     status: "active",

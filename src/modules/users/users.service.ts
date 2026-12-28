@@ -170,13 +170,10 @@ export async function findUserByIdOrSlug(idOrSlug: string) {
   }
   const bySlug = await User.findOne({ slug: key.toLowerCase() });
   if (bySlug) return bySlug;
+  // Old links where the name part of the slug changed: match on the id suffix (uses the slug index).
   const short = key.match(/-([a-f0-9]{6})$/i)?.[1]?.toLowerCase();
   if (short) {
-    return User.findOne({
-      $expr: {
-        $eq: [{ $substrCP: [{ $toString: "$_id" }, 18, 6] }, short],
-      },
-    });
+    return User.findOne({ slug: new RegExp(`-${short}$`) });
   }
   return null;
 }
@@ -419,41 +416,42 @@ export async function toggleFollow(viewerId: string, targetId: string) {
     throw new AppError(401, "User not found", "UNAUTHORIZED");
   }
 
-  const already = idsOf(viewer.following).includes(targetId);
-  if (already) {
-    viewer.following = (viewer.following || []).filter(
-      (id) => String(id) !== targetId,
-    ) as typeof viewer.following;
-    target.followers = (target.followers || []).filter(
-      (id) => String(id) !== viewerId,
-    ) as typeof target.followers;
-  } else {
-    viewer.following = [...(viewer.following || []), target._id] as typeof viewer.following;
-    target.followers = [...(target.followers || []), viewer._id] as typeof target.followers;
+  const realTargetId = target._id.toString();
+  if (realTargetId === viewerId) {
+    throw new AppError(400, "Cannot follow yourself", "VALIDATION_ERROR");
   }
-  await Promise.all([viewer.save(), target.save()]);
+  const already = idsOf(viewer.following).includes(realTargetId);
+  if (!already && (await isEitherBlocked(viewerId, realTargetId))) {
+    throw new AppError(403, "You can't follow this user", "FORBIDDEN");
+  }
+  const op = already ? "$pull" : "$addToSet";
+  const [updatedViewer, updatedTarget] = await Promise.all([
+    User.findByIdAndUpdate(viewer._id, { [op]: { following: target._id } }, { new: true }).select(
+      "following",
+    ),
+    User.findByIdAndUpdate(target._id, { [op]: { followers: viewer._id } }, { new: true }).select(
+      "followers",
+    ),
+  ]);
   return {
     following: !already,
-    followersCount: idsOf(target.followers).length,
-    followingCount: idsOf(viewer.following).length,
+    followersCount: idsOf(updatedTarget?.followers).length,
+    followingCount: idsOf(updatedViewer?.following).length,
   };
 }
 
 export async function removeFollower(userId: string, followerId: string) {
-  const [user, follower] = await Promise.all([User.findById(userId), User.findById(followerId)]);
+  if (!isMongoObjectId(followerId)) {
+    throw new AppError(400, "Invalid user id", "VALIDATION_ERROR");
+  }
+  const user = await User.findById(userId).select("isActive");
   if (!user || !user.isActive) {
     throw new AppError(401, "User not found", "UNAUTHORIZED");
   }
-  user.followers = (user.followers || []).filter(
-    (id) => String(id) !== followerId,
-  ) as typeof user.followers;
-  if (follower) {
-    follower.following = (follower.following || []).filter(
-      (id) => String(id) !== userId,
-    ) as typeof follower.following;
-    await follower.save();
-  }
-  await user.save();
+  await Promise.all([
+    User.updateOne({ _id: userId }, { $pull: { followers: followerId } }),
+    User.updateOne({ _id: followerId }, { $pull: { following: userId } }),
+  ]);
   return { ok: true };
 }
 
@@ -540,12 +538,28 @@ export async function purgeExpiredAccountDeletions(limit = 50) {
     user.instagram = "";
     user.linkedin = "";
     user.twitter = "";
+    user.gender = "";
+    user.dateOfBirth = "";
     user.set("devices", []);
     user.set("passwordHash", undefined);
+    user.set("passwordHistory", []);
     user.set("providers", []);
+    user.set("followers", []);
+    user.set("following", []);
+    user.set("blockedUsers", []);
+    user.set("savedListingIds", []);
+    user.set("savedListingAt", {});
+    user.set("compareListingIds", []);
+    user.set("payoutProfile", {});
     user.set("scheduledDeletionAt", null);
     user.set("deletionReason", "");
     await user.save();
+    await User.updateMany(
+      { $or: [{ followers: user._id }, { following: user._id }] },
+      { $pull: { followers: user._id, following: user._id } },
+    ).catch(() => undefined);
+    const { revokeAllLoginSessions } = await import("../auth/loginActivity.js");
+    await revokeAllLoginSessions(id).catch(() => undefined);
     purged += 1;
   }
   return { purged };

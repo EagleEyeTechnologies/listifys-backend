@@ -129,12 +129,15 @@ function searchableExtras(listing: ListingDocument) {
   const extras = (listing.extras || {}) as Record<string, unknown>;
   const colors: string[] = [];
   const brands: string[] = [];
-  for (const key of ["vehicle", "fashion", "electronics", "mobile", "furniture"]) {
+  for (const key of ["vehicle", "fashion", "electronics", "mobile", "furniture", "goods", "job"]) {
     const bag = extras[key];
     if (!bag || typeof bag !== "object") continue;
     const row = bag as Record<string, unknown>;
     if (row.color) colors.push(String(row.color));
-    if (row.brand) brands.push(String(row.brand));
+    if (row.material) colors.push(String(row.material));
+    for (const field of ["brand", "model", "companyName"]) {
+      if (row[field]) brands.push(String(row[field]));
+    }
   }
   return {
     color: colors.join(" "),

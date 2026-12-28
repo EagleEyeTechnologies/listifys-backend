@@ -33,7 +33,7 @@ boostRouter.get(
           amountDisplay: formatMinor(p.amountMinor, p.currency),
           totalDisplay: formatMinor(p.totalMinor, p.currency),
         })),
-        payments: paymentConfigFor(req.countryCode),
+        payments: await paymentConfigFor(req.countryCode),
       },
     });
   }),
@@ -87,7 +87,7 @@ boostRouter.post(
       throw new AppError(404, "Plan not found", "NOT_FOUND");
     }
 
-    const cfg = paymentConfigFor(req.countryCode);
+    const cfg = await paymentConfigFor(req.countryCode);
     if (!cfg.provider) {
       throw new AppError(
         503,
@@ -152,12 +152,10 @@ boostRouter.post(
       listingId: parsed.data.listingId,
       provider: "stripe",
       providerPaymentId: intent.id,
-      providerClientSecret: intent.client_secret || "",
     });
 
     // Keep Payment.providerPaymentId as PaymentIntent id for webhook lookup
     payment.providerPaymentId = intent.id;
-    payment.providerClientSecret = intent.client_secret || "";
     await payment.save();
 
     res.json({

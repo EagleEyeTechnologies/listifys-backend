@@ -2,6 +2,7 @@ import { env } from "../../config/env.js";
 import { AppError } from "../../utils/AppError.js";
 import type { CountryCode } from "../../types/domain.js";
 import { logger } from "../../utils/logger.js";
+import { PlatformSettings } from "../admin/platformSettings.model.js";
 
 export type PaymentProvider = "razorpay" | "stripe" | null;
 
@@ -24,18 +25,55 @@ export function paymentCountryForCharge(
   return viewerCountry;
 }
 
-export function paymentConfigFor(countryCode: CountryCode) {
-  const razorpayReady =
-    Boolean(env.RAZORPAY_ENABLED) &&
-    Boolean(env.RAZORPAY_KEY_ID) &&
-    Boolean(env.RAZORPAY_KEY_SECRET);
-  const stripeReady =
-    Boolean(env.STRIPE_ENABLED) &&
-    Boolean(env.STRIPE_SECRET_KEY) &&
-    Boolean(env.STRIPE_PUBLISHABLE_KEY);
+export type IndiaPaymentProvider = "razorpay" | "stripe";
+
+export function providerReadiness() {
+  return {
+    razorpay:
+      Boolean(env.RAZORPAY_ENABLED) &&
+      Boolean(env.RAZORPAY_KEY_ID) &&
+      Boolean(env.RAZORPAY_KEY_SECRET),
+    stripe:
+      Boolean(env.STRIPE_ENABLED) &&
+      Boolean(env.STRIPE_SECRET_KEY) &&
+      Boolean(env.STRIPE_PUBLISHABLE_KEY),
+  };
+}
+
+// Other server instances pick up an admin change once this TTL expires.
+const INDIA_PROVIDER_TTL_MS = 30_000;
+let indiaProviderCache: { value: IndiaPaymentProvider; expiresAt: number } | null = null;
+
+export async function getIndiaPaymentProvider(): Promise<IndiaPaymentProvider> {
+  if (indiaProviderCache && indiaProviderCache.expiresAt > Date.now()) {
+    return indiaProviderCache.value;
+  }
+  let value: IndiaPaymentProvider = "razorpay";
+  try {
+    const settings = await PlatformSettings.findOne({ key: "default" })
+      .select("indiaPaymentProvider")
+      .lean();
+    if (settings?.indiaPaymentProvider === "stripe") value = "stripe";
+  } catch (err) {
+    logger.warn("Could not read India payment provider setting", { err });
+  }
+  indiaProviderCache = { value, expiresAt: Date.now() + INDIA_PROVIDER_TTL_MS };
+  return value;
+}
+
+export function setIndiaPaymentProviderCache(value: IndiaPaymentProvider) {
+  indiaProviderCache = { value, expiresAt: Date.now() + INDIA_PROVIDER_TTL_MS };
+}
+
+export async function paymentConfigFor(countryCode: CountryCode) {
+  const ready = providerReadiness();
+  const razorpayReady = ready.razorpay;
+  const stripeReady = ready.stripe;
+  const indiaProvider = countryCode === "IN" ? await getIndiaPaymentProvider() : null;
 
   let provider: PaymentProvider = null;
-  if (countryCode === "IN" && razorpayReady) provider = "razorpay";
+  if (countryCode === "IN" && indiaProvider === "stripe" && stripeReady) provider = "stripe";
+  else if (countryCode === "IN" && razorpayReady) provider = "razorpay";
   else if ((countryCode === "US" || countryCode === "CA") && stripeReady) {
     provider = "stripe";
   } else if (razorpayReady) provider = "razorpay";
@@ -250,6 +288,8 @@ export async function refundProviderPayment(input: {
       headers: {
         Authorization: `Bearer ${env.STRIPE_SECRET_KEY}`,
         "Content-Type": "application/x-www-form-urlencoded",
+        // A retried request (timeout, double click) returns the same refund instead of a second one.
+        "Idempotency-Key": `refund-${input.providerPaymentId}-${input.amountMinor}`,
       },
       body: params.toString(),
     });

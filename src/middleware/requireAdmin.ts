@@ -30,22 +30,11 @@ async function assertAdmin(req: Request, _res: Response, next: NextFunction) {
     }
     const email = (user.email || "").trim().toLowerCase();
     const owner = isOwnerEmail(email);
-    let account = await AdminAccount.findOne({ email, isActive: true });
+    const account = owner ? null : await AdminAccount.findOne({ email, isActive: true });
 
-    if (!owner && !account) {
+    // An "owner" row whose email is no longer in OWNER_EMAILS has been demoted.
+    if (!owner && (!account || account.role === "owner")) {
       return next(new AppError(403, "Access denied. Admins and owners only.", "FORBIDDEN"));
-    }
-
-    if (owner) {
-      await AdminAccount.updateOne(
-        { email },
-        {
-          $set: { email, role: "owner", isActive: true },
-          $setOnInsert: { addedByEmail: "system" },
-        },
-        { upsert: true },
-      );
-      account = await AdminAccount.findOne({ email });
     }
 
     const role = (owner ? "owner" : (account?.role as AdminRole) || "moderator") as AdminRole;
@@ -62,6 +51,14 @@ async function assertAdmin(req: Request, _res: Response, next: NextFunction) {
 
 /** requireAuth then owner (OWNER_EMAILS) or active AdminAccount. */
 export const requireAdmin = [requireAuth, assertAdmin];
+
+/** Restrict an admin route to specific roles (owners always pass). Use after requireAdmin. */
+export function requireRole(...roles: AdminRole[]) {
+  return (req: Request, _res: Response, next: NextFunction) => {
+    if (req.isOwner || (req.adminRole && roles.includes(req.adminRole))) return next();
+    next(new AppError(403, "Your admin role can't perform this action", "FORBIDDEN"));
+  };
+}
 
 /** Owners only (role management). */
 export async function requireOwner(req: Request, _res: Response, next: NextFunction) {

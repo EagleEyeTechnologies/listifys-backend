@@ -1,11 +1,13 @@
 import { randomBytes } from "node:crypto";
 import mongoose from "mongoose";
 import { EventBooking } from "./eventBooking.model.js";
+import { EventOrganizerPayout } from "./eventPayout.model.js";
 import { Payment } from "../payments/payment.model.js";
 import { Listing } from "../listings/listing.model.js";
 import { User } from "../users/user.model.js";
 import { createNotification } from "../notifications/notification.service.js";
 import { refundProviderPayment } from "../payments/payments.service.js";
+import { claimPaymentSuccess } from "../payments/claimPayment.js";
 import { AppError } from "../../utils/AppError.js";
 import { eventStartFromExtras, isEventPastFromExtras } from "./eventDate.js";
 import { logger } from "../../utils/logger.js";
@@ -24,7 +26,9 @@ import {
   type RefundPolicy,
 } from "./refundPolicy.js";
 import {
+  attachRouteTransferForPayment,
   getOrganizerPayoutForListing,
+  reverseRouteTransferForRefund,
   splitTicketAmount,
   syncOrganizerPayoutForListing,
 } from "./eventPayout.service.js";
@@ -235,6 +239,7 @@ async function enrichBooking(doc: BookingDoc) {
     (listing.extras as { event?: Record<string, unknown> }).event
       ? ((listing.extras as { event: Record<string, unknown> }).event as Record<string, unknown>)
       : {};
+  const startsAt = event.startsAt ? String(event.startsAt) : "";
   return serializeBooking(doc, {
     eventImage: absolutizeMediaUrl(
       Array.isArray(listing?.images) ? String(listing.images[0] || "") : "",
@@ -242,9 +247,10 @@ async function enrichBooking(doc: BookingDoc) {
     venue: String(
       event.venue || (listing as { venue?: string } | null)?.venue || listing?.location || "",
     ),
-    eventDate: event.date ? String(event.date) : event.eventDate ? String(event.eventDate) : "",
-    eventTime: event.time ? String(event.time) : event.eventTime ? String(event.eventTime) : "",
-    startsAt: event.startsAt ? String(event.startsAt) : "",
+    // startsAt is the organizer's local "YYYY-MM-DDTHH:mm".
+    eventDate: /^\d{4}-\d{2}-\d{2}/.test(startsAt) ? startsAt.slice(0, 10) : "",
+    eventTime: /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/.test(startsAt) ? startsAt.slice(11, 16) : "",
+    startsAt,
     listingExtras: listing?.extras,
   });
 }
@@ -312,7 +318,6 @@ export async function createPendingTicketCheckout(
     countryCode: CountryCode;
     provider: "razorpay" | "stripe";
     providerOrderId?: string;
-    providerClientSecret?: string;
     providerPaymentId?: string;
   },
 ): Promise<
@@ -380,7 +385,6 @@ export async function createPendingTicketCheckout(
     listingId: listing._id,
     providerOrderId: input.providerOrderId || "",
     providerPaymentId: input.providerPaymentId || "",
-    providerClientSecret: input.providerClientSecret || "",
     metadata: { ticketQuantity: qty, ticketTierId: tier?.id || "" },
   });
 
@@ -390,20 +394,59 @@ export async function createPendingTicketCheckout(
   return { booking, payment, listing, free: false };
 }
 
-export async function activateEventBookingFromPayment(paymentId: string) {
-  const payment = await Payment.findById(paymentId);
-  if (!payment) throw new AppError(404, "Payment not found", "NOT_FOUND");
-
-  if (payment.status === "succeeded") {
-    const existing = payment.eventBookingId
-      ? await EventBooking.findById(payment.eventBookingId)
-      : null;
-    return { payment, booking: existing, already: true as const };
+async function refundOversoldBooking(
+  payment: InstanceType<typeof Payment>,
+  booking: BookingDoc,
+  listing: ListingDoc,
+) {
+  logger.warn("Event sold out before payment completed — refunding", {
+    paymentId: payment._id.toString(),
+    bookingId: booking._id.toString(),
+  });
+  try {
+    if (payment.provider !== "mock") {
+      await refundProviderPayment({
+        provider: String(payment.provider || ""),
+        providerPaymentId: payment.providerPaymentId || "",
+        amountMinor: payment.totalMinor,
+      });
+    }
+    payment.status = "refunded";
+    payment.refundedAt = new Date();
+    await payment.save();
+    booking.status = "refunded";
+    booking.refundedAt = new Date();
+  } catch (err) {
+    // Leave the payment succeeded so an admin can see and refund it manually.
+    logger.error("Automatic sold-out refund failed", {
+      paymentId: payment._id.toString(),
+      err: err instanceof Error ? err.message : String(err),
+    });
+    booking.status = "cancelled";
   }
+  booking.cancelledAt = new Date();
+  booking.metadata = { ...metadataOf(booking), cancelReason: "sold_out" };
+  await booking.save();
+  await notify({
+    userId: booking.userId.toString(),
+    type: "listing",
+    title: `${listing.title} sold out`,
+    body: "The last tickets were taken while you were paying. Your payment is being refunded in full.",
+    href: `/event-tickets/${booking._id.toString()}`,
+    image: listing.images?.[0] || "",
+  });
+}
 
-  payment.status = "succeeded";
-  payment.succeededAt = new Date();
-  await payment.save();
+export async function activateEventBookingFromPayment(paymentId: string) {
+  const payment = await claimPaymentSuccess(paymentId);
+  if (!payment) {
+    const current = await Payment.findById(paymentId);
+    if (!current) throw new AppError(404, "Payment not found", "NOT_FOUND");
+    const existing = current.eventBookingId
+      ? await EventBooking.findById(current.eventBookingId)
+      : null;
+    return { payment: current, booking: existing, already: true as const };
+  }
 
   const booking = payment.eventBookingId
     ? await EventBooking.findById(payment.eventBookingId)
@@ -419,6 +462,17 @@ export async function activateEventBookingFromPayment(paymentId: string) {
   const listing = await Listing.findById(booking.listingId);
   if (!listing) {
     throw new AppError(404, "Event listing not found", "NOT_FOUND");
+  }
+
+  // Two buyers can check out the last seats at once; whoever pays second gets an automatic refund.
+  if (booking.status !== "confirmed") {
+    try {
+      await assertSeatsAvailable(listing, booking.ticketTierId || null, booking.ticketQuantity);
+    } catch (err) {
+      if (!(err instanceof AppError) || err.code !== "INSUFFICIENT_TICKETS") throw err;
+      await refundOversoldBooking(payment, booking, listing);
+      return { payment, booking, already: false as const };
+    }
   }
 
   const grossMinor = payment.totalMinor || toMinorUnits(Number(booking.totalAmount || 0));
@@ -448,6 +502,7 @@ export async function activateEventBookingFromPayment(paymentId: string) {
 
   await confirmBooking(booking, listing);
   void syncOrganizerPayoutForListing(booking.listingId.toString()).catch(() => undefined);
+  void attachRouteTransferForPayment(payment._id.toString()).catch(() => undefined);
   return { payment, booking, already: false as const };
 }
 
@@ -460,6 +515,11 @@ export async function markEventTicketRefunded(paymentId: string) {
     payment.refundedAt = new Date();
     await payment.save();
   }
+  const refundedMinor = Number(
+    (payment.metadata as { refundedMinor?: unknown } | undefined)?.refundedMinor ??
+      payment.totalMinor,
+  );
+  await reverseRouteTransferForRefund(payment, refundedMinor);
 
   if (!payment.eventBookingId) return;
   const booking = await EventBooking.findById(payment.eventBookingId);
@@ -708,6 +768,7 @@ async function cancelUnderPolicy(
       "CANCELLATION_CLOSED",
     );
   }
+  if (quote.percent > 0) await assertPayoutNotSent(booking.listingId);
   const claimed = await EventBooking.findOneAndUpdate(
     { _id: booking._id, status: "confirmed" },
     { $set: { status: "withdraw_requested" } },
@@ -731,6 +792,7 @@ async function cancelUnderPolicy(
       }
       refundMinor = Math.floor((payment.totalMinor * quote.percent) / 100);
       if (refundMinor > 0) {
+        await reverseRouteTransferForRefund(payment, refundMinor);
         await refundProviderPayment({
           provider: payment.provider,
           providerPaymentId: payment.providerPaymentId || "",
@@ -814,13 +876,27 @@ async function organizerBooking(bookingId: string, userId: string) {
   return booking;
 }
 
+/** Once the organizer has been paid, a refund would come out of the platform's pocket. */
+async function assertPayoutNotSent(listingId: mongoose.Types.ObjectId) {
+  const payout = await EventOrganizerPayout.findOne({ listingId }).select("status").lean();
+  if (payout && (payout.status === "paid" || payout.status === "processing")) {
+    throw new AppError(
+      400,
+      "Earnings for this event have already been paid out, so refunds need to go through Listifys support.",
+      "PAYOUT_SENT",
+    );
+  }
+}
+
 /** Refunds the captured payment at the provider, then marks booking + payment refunded. */
 async function refundBooking(booking: BookingDoc) {
+  await assertPayoutNotSent(booking.listingId);
   const payment = booking.paymentId ? await Payment.findById(booking.paymentId) : null;
   if (!payment || payment.status !== "succeeded") {
     if (payment?.status === "refunded") return;
     throw new AppError(400, "No completed payment found for this booking", "REFUND_UNAVAILABLE");
   }
+  await reverseRouteTransferForRefund(payment, payment.totalMinor);
   await refundProviderPayment({
     provider: payment.provider,
     providerPaymentId: payment.providerPaymentId || "",

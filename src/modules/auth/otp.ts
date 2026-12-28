@@ -10,7 +10,8 @@ export type OtpDelivery = "logged" | "sms" | "email" | "unavailable";
 const TWILIO_VERIFY_MARKER = "twilio-verify";
 /** Wrong guesses allowed while the code is still inside its expiry window. */
 const OTP_MAX_ATTEMPTS = 5;
-const OTP_ATTEMPTS_MESSAGE = "Too many incorrect attempts. Request a new OTP.";
+const OTP_ATTEMPTS_MESSAGE = "Too many incorrect attempts. Try again in a few minutes.";
+const OTP_RESEND_COOLDOWN_SECONDS = 30;
 
 function otpKey(channel: "email" | "phone", target: string) {
   return `otp:${channel}:${target}`;
@@ -28,9 +29,26 @@ function attemptsExceeded(): never {
   throw new AppError(400, OTP_ATTEMPTS_MESSAGE, "OTP_ATTEMPTS_EXCEEDED");
 }
 
-async function clearOtpState(channel: "email" | "phone", target: string) {
-  await kv.del(attemptsKey(channel, target));
-  await kv.del(lockKey(channel, target));
+/**
+ * A new code does not reset the failed-attempt counter or lock, otherwise an attacker
+ * could request a fresh code after every few guesses and brute-force indefinitely.
+ */
+async function assertCanIssueOtp(channel: "email" | "phone", target: string) {
+  if (await kv.get(lockKey(channel, target))) {
+    throw new AppError(429, OTP_ATTEMPTS_MESSAGE, "OTP_ATTEMPTS_EXCEEDED");
+  }
+  const fresh = await kv.setIfAbsent(
+    `otp-cooldown:${channel}:${target}`,
+    "1",
+    OTP_RESEND_COOLDOWN_SECONDS,
+  );
+  if (!fresh) {
+    throw new AppError(
+      429,
+      `Please wait ${OTP_RESEND_COOLDOWN_SECONDS} seconds before requesting another code.`,
+      "OTP_RESEND_COOLDOWN",
+    );
+  }
 }
 
 function twilioAuthHeader(): string {
@@ -265,7 +283,7 @@ export async function issueOtp(
 
   if (channel === "phone") {
     const e164 = toE164(target);
-    await clearOtpState(channel, target);
+    await assertCanIssueOtp(channel, target);
 
     if (twilioSmsConfigured()) {
       const code = String(randomInt(100000, 999999));
@@ -337,7 +355,7 @@ export async function issueOtp(
     return { expiresIn: env.OTP_TTL_SECONDS, delivery };
   }
 
-  await clearOtpState(channel, target);
+  await assertCanIssueOtp(channel, target);
   const code = String(randomInt(100000, 999999));
   await kv.set(otpKey(channel, target), code, env.OTP_TTL_SECONDS);
 

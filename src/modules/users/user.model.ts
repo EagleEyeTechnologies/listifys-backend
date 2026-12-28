@@ -84,17 +84,33 @@ const userSchema = new Schema(
       trialUsed: { type: Boolean, default: false },
       freeBoostsRemaining: { type: Number, default: 0 },
       freeBoostsPerMonth: { type: Number, default: 3 },
-      freeBoostsResetAt: Date,
       subscriptionId: { type: Schema.Types.ObjectId, ref: "SellerSubscription" },
       provider: { type: String, default: "" },
     },
-    /** Bank/UPI details for event ticket organizer payouts (manual settlement). */
+    /** Bank/UPI/Stripe Connect details for event ticket organizer payouts. */
     payoutProfile: {
       method: { type: String, enum: ["", "bank", "upi"], default: "" },
       accountHolderName: { type: String, trim: true, default: "" },
       accountNumber: { type: String, trim: true, default: "" },
       ifsc: { type: String, trim: true, uppercase: true, default: "" },
       upiId: { type: String, trim: true, lowercase: true, default: "" },
+      razorpayContactId: { type: String, trim: true, default: "" },
+      razorpayFundAccountId: { type: String, trim: true, default: "" },
+      razorpayLinkedAccountId: { type: String, trim: true, default: "" },
+      pan: { type: String, trim: true, uppercase: true, default: "" },
+      kycPhone: { type: String, trim: true, default: "" },
+      street: { type: String, trim: true, default: "" },
+      city: { type: String, trim: true, default: "" },
+      state: { type: String, trim: true, default: "" },
+      postalCode: { type: String, trim: true, default: "" },
+      razorpayStakeholderId: { type: String, trim: true, default: "" },
+      razorpayRouteProductId: { type: String, trim: true, default: "" },
+      razorpayRouteStatus: { type: String, trim: true, default: "" },
+      razorpayRouteSettlementSynced: { type: Boolean, default: false },
+      razorpayRouteError: { type: String, trim: true, default: "" },
+      stripeAccountId: { type: String, trim: true, default: "" },
+      stripeOnboardingComplete: { type: Boolean, default: false },
+      stripePayoutsEnabled: { type: Boolean, default: false },
       updatedAt: { type: Date, default: null },
     },
   },
@@ -105,7 +121,11 @@ userSchema.index(
   { email: 1 },
   { unique: true, partialFilterExpression: { email: { $type: "string" } } },
 );
-userSchema.index({ phone: 1 }, { sparse: true });
+userSchema.index({ phone: 1, phoneCode: 1 }, { sparse: true });
+userSchema.index({ "providers.provider": 1, "providers.providerId": 1 });
+userSchema.index({ blockedUsers: 1 });
+userSchema.index({ scheduledDeletionAt: 1 }, { sparse: true });
+userSchema.index({ "payoutProfile.stripeAccountId": 1 }, { sparse: true });
 
 export type UserDocument = InferSchemaType<typeof userSchema> & {
   _id: mongoose.Types.ObjectId;
