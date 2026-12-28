@@ -40,6 +40,7 @@ const listingOfferSchema = new Schema(
 
 listingOfferSchema.index({ seller: 1, createdAt: -1 });
 listingOfferSchema.index({ buyer: 1, createdAt: -1 });
+listingOfferSchema.index({ listing: 1, buyer: 1, status: 1 });
 
 export type ListingOfferDocument = InferSchemaType<typeof listingOfferSchema> & {
   _id: mongoose.Types.ObjectId;

@@ -58,7 +58,10 @@ const listingSchema = new Schema(
       default: "active",
       index: true,
     },
+    /** Set by boosts only. */
     featured: { type: Boolean, default: false },
+    /** Paused by moderation — the seller cannot re-activate it. */
+    moderationHold: { type: Boolean, default: false },
     views: { type: Number, default: 0 },
     extras: { type: Schema.Types.Mixed, default: {} },
   },

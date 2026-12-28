@@ -120,7 +120,14 @@ function locationFromHeaders(req: Request): GeoFields | null {
     header(req, "x-vercel-ip-country") ||
     header(req, "cloudfront-viewer-country");
   if (!city && !country) return null;
-  return { city: decodeURIComponent(city), region: decodeURIComponent(region), country };
+  const decode = (value: string) => {
+    try {
+      return decodeURIComponent(value).slice(0, 80);
+    } catch {
+      return value.slice(0, 80);
+    }
+  };
+  return { city: decode(city), region: decode(region), country: country.slice(0, 8) };
 }
 
 async function lookupLocation(ip: string): Promise<GeoFields | null> {

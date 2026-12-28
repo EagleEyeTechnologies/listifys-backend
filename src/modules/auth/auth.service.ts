@@ -17,7 +17,7 @@ import {
   storeSession,
   verifyRefreshToken,
 } from "./tokens.js";
-import { touchLoginSession } from "./loginActivity.js";
+import { revokeAllLoginSessions, touchLoginSession } from "./loginActivity.js";
 import { AppError } from "../../utils/AppError.js";
 import { absolutizeMediaUrl } from "../../utils/mediaUrl.js";
 import {
@@ -64,15 +64,21 @@ export const emailResetPasswordSchema = z.object({
   password: z.string().min(8).max(128),
 });
 
+const phoneCodeSchema = z
+  .string()
+  .trim()
+  .regex(/^\+?\d{1,4}$/, "Invalid country code")
+  .default("+91");
+
 export const phoneRequestSchema = z.object({
   phone: z.string().min(8).max(20),
-  phoneCode: z.string().min(1).max(5).default("+91"),
+  phoneCode: phoneCodeSchema,
   purpose: z.enum(["login", "register"]).optional(),
 });
 
 export const phoneVerifySchema = z.object({
   phone: z.string().min(8).max(20),
-  phoneCode: z.string().min(1).max(5).default("+91"),
+  phoneCode: phoneCodeSchema,
   code: z.string().min(4).max(8),
   name: optionalPersonNameSchema,
   countryCode: z.enum(["US", "CA", "IN"]).optional(),
@@ -118,6 +124,12 @@ function publicUser(user: {
   };
 }
 
+function assertActive(user: { isActive?: boolean | null }) {
+  if (user.isActive === false) {
+    throw new AppError(403, "This account has been disabled. Contact support.", "ACCOUNT_DISABLED");
+  }
+}
+
 async function tokensFor(userId: string, existingSessionId?: string) {
   const jti = randomUUID();
   const sessionId = existingSessionId || randomUUID();
@@ -153,6 +165,7 @@ export async function registerWithEmail(input: z.infer<typeof emailRegisterSchem
   const passwordHash = await hashPassword(input.password);
 
   if (existing) {
+    assertActive(existing);
     existing.passwordHash = passwordHash;
     if (input.name && !existing.name) existing.name = input.name;
     if (input.countryCode) existing.countryCode = input.countryCode;
@@ -251,6 +264,7 @@ export async function resetPasswordWithOtp(input: z.infer<typeof emailResetPassw
   }
   await user.save();
   await consumeOtp("email", email);
+  await revokeAllLoginSessions(user._id.toString());
   const tokens = await tokensFor(user._id.toString());
   return { user: publicUser(user), ...tokens };
 }
@@ -275,27 +289,23 @@ export async function verifyEmailOtp(input: z.infer<typeof emailVerifySchema>) {
       providers: [{ provider: "email", providerId: email }],
     });
   } else if (!user.providers?.some((p) => p.provider === "email")) {
+    assertActive(user);
     user.providers.push({ provider: "email", providerId: email });
     if (input.name && !user.name) user.name = input.name;
     if (input.countryCode) user.countryCode = input.countryCode;
     await user.save();
   }
+  assertActive(user);
 
   const tokens = await tokensFor(user._id.toString());
   return { user: publicUser(user), ...tokens };
 }
 
-async function findUserByPhone(phoneCode: string, phone: string, rawPhone?: string) {
+async function findUserByPhone(phoneCode: string, phone: string) {
   const parts = normalizePhoneParts(phoneCode, phone);
   const code = parts.phoneCode || phoneCode;
   const national = parts.phone || phone;
-  return (
-    (await User.findOne({ phone: national, phoneCode: code })) ||
-    (rawPhone ? await User.findOne({ phone: rawPhone }) : null) ||
-    (await User.findOne({ phone: national })) ||
-    (await User.findOne({ phone: `${code}${national}` })) ||
-    (await User.findOne({ phone: `+${code.replace("+", "")}${national}` }))
-  );
+  return User.findOne({ phone: national, phoneCode: code });
 }
 
 function phoneNotRegistered() {
@@ -322,7 +332,7 @@ export async function requestPhoneOtp(
     );
   }
 
-  const existing = await findUserByPhone(normalized.phoneCode, normalized.phone, phone);
+  const existing = await findUserByPhone(normalized.phoneCode, normalized.phone);
 
   if (purpose === "register") {
     if (existing) {
@@ -358,7 +368,7 @@ export async function verifyPhoneOtp(input: z.infer<typeof phoneVerifySchema>) {
   const phone = parts.phone || normalized.phone;
   const purpose = input.purpose === "register" ? "register" : "login";
 
-  let user = await findUserByPhone(phoneCode, phone, input.phone);
+  let user = await findUserByPhone(phoneCode, phone);
 
   if (purpose === "register" && user) {
     throw new AppError(
@@ -381,6 +391,7 @@ export async function verifyPhoneOtp(input: z.infer<typeof phoneVerifySchema>) {
       providers: [{ provider: "phone", providerId: `${phoneCode}:${phone}` }],
     });
   } else {
+    assertActive(user);
     if (!user.providers?.some((p) => p.provider === "phone")) {
       user.providers.push({
         provider: "phone",
@@ -412,12 +423,13 @@ export async function refreshSession(refreshToken: string) {
       throw new AppError(401, "Session ended. Sign in again.", "UNAUTHORIZED");
     }
   }
-  await revokeRefreshToken(payload.sub, payload.jti);
-  const tokens = await tokensFor(payload.sub, payload.sid);
   const user = await User.findById(payload.sub);
   if (!user || !user.isActive) {
+    await revokeRefreshToken(payload.sub, payload.jti);
     throw new AppError(401, "User not found", "UNAUTHORIZED");
   }
+  await revokeRefreshToken(payload.sub, payload.jti);
+  const tokens = await tokensFor(payload.sub, payload.sid);
   return { user: publicUser(user), ...tokens };
 }
 
@@ -446,6 +458,13 @@ export async function socialLogin(
       ? await verifyGoogleIdToken(input.idToken)
       : await verifyGoogleAccessToken(input.accessToken || "");
     const email = identity.email;
+    if (!identity.emailVerified) {
+      throw new AppError(
+        401,
+        "Your Google email address is not verified. Verify it with Google and try again.",
+        "EMAIL_NOT_VERIFIED",
+      );
+    }
 
     let user = await User.findOne({
       $or: [
@@ -462,6 +481,7 @@ export async function socialLogin(
     });
 
     if (user) {
+      assertActive(user);
       if (!user.providers?.some((p) => p.provider === "google")) {
         user.providers.push({
           provider: "google",
@@ -491,10 +511,11 @@ export async function socialLogin(
     throw new AppError(400, "Apple identity token is required", "VALIDATION_ERROR");
   }
   const identity = await verifyAppleIdentityToken(input.idToken);
+  const appleEmail = identity.email && identity.emailVerified ? identity.email : undefined;
   const displayName =
-    [input.givenName, input.familyName].filter(Boolean).join(" ").trim() ||
+    [input.givenName, input.familyName].filter(Boolean).join(" ").trim().slice(0, 80) ||
     input.name ||
-    (identity.email ? identity.email.split("@")[0] : "Apple User");
+    (appleEmail ? appleEmail.split("@")[0] : "Apple User");
 
   let user = await User.findOne({
     $or: [
@@ -506,11 +527,12 @@ export async function socialLogin(
           },
         },
       },
-      ...(identity.email ? [{ email: identity.email }] : []),
+      ...(appleEmail ? [{ email: appleEmail }] : []),
     ],
   });
 
   if (user) {
+    assertActive(user);
     if (!user.providers?.some((p) => p.provider === "apple")) {
       user.providers.push({
         provider: "apple",
@@ -520,16 +542,13 @@ export async function socialLogin(
     if (displayName && displayName !== "Apple User" && (!user.name || user.name === "Apple User")) {
       user.name = displayName;
     }
-    if (identity.email && !user.email) user.email = identity.email;
+    if (appleEmail && !user.email) user.email = appleEmail;
     if (input.countryCode) user.countryCode = input.countryCode;
     await user.save();
   } else {
-    // Prefer Apple-provided email (public or Hide My Email relay). Client will
-    // prompt for a real inbox when the address is a private relay.
-    const email =
-      identity.email ||
-      input.email?.trim().toLowerCase() ||
-      `apple.${identity.appleId}@users.listifys.app`;
+    // Only an email Apple itself vouches for is trusted (public or Hide My Email relay).
+    // Otherwise a placeholder is used and the client prompts for a real inbox via OTP.
+    const email = appleEmail || `apple.${identity.appleId}@users.listifys.app`;
     user = await User.create({
       email,
       name: displayName,

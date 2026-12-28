@@ -13,7 +13,13 @@ export const draftClientIdSchema = z
 export const savePostDraftSchema = z.object({
   source: z.enum(["web", "mobile"]),
   step: z.number().int().min(0).max(20).optional().default(0),
-  form: z.record(z.string(), z.unknown()),
+  form: z
+    .record(z.string(), z.unknown())
+    .refine(
+      (form) => Buffer.byteLength(JSON.stringify(form), "utf8") <= 64_000,
+      "Draft is too large",
+    )
+    .refine((form) => !JSON.stringify(form).includes('"$'), "Draft contains an invalid field"),
   savedAt: z.string().datetime().optional(),
 });
 
@@ -39,7 +45,9 @@ export async function savePostDraft(
   clientId: string,
   input: z.infer<typeof savePostDraftSchema>,
 ) {
-  const savedAt = input.savedAt ? new Date(input.savedAt) : new Date();
+  // A device clock far in the future must not make this draft impossible to overwrite.
+  const now = Date.now();
+  const savedAt = new Date(Math.min(input.savedAt ? Date.parse(input.savedAt) : now, now + 60_000));
   const existing = await PostDraft.findOne({ user: userId, clientId });
   // A slow request from another device must not overwrite a newer save.
   if (existing?.savedAt && existing.savedAt.getTime() > savedAt.getTime()) {

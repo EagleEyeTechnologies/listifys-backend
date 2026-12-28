@@ -48,7 +48,9 @@ export function signRefreshToken(userId: string, jti: string, sessionId?: string
 
 export function verifyAccessToken(token: string): AccessPayload {
   try {
-    const payload = jwt.verify(token, env.JWT_ACCESS_SECRET) as AccessPayload;
+    const payload = jwt.verify(token, env.JWT_ACCESS_SECRET, {
+      algorithms: ["HS256"],
+    }) as AccessPayload;
     if (payload.type !== "access") throw new Error("wrong type");
     return payload;
   } catch {
@@ -58,7 +60,9 @@ export function verifyAccessToken(token: string): AccessPayload {
 
 export function verifyRefreshToken(token: string): RefreshPayload {
   try {
-    const payload = jwt.verify(token, env.JWT_REFRESH_SECRET) as RefreshPayload;
+    const payload = jwt.verify(token, env.JWT_REFRESH_SECRET, {
+      algorithms: ["HS256"],
+    }) as RefreshPayload;
     if (payload.type !== "refresh") throw new Error("wrong type");
     return payload;
   } catch {

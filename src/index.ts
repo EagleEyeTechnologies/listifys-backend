@@ -3,36 +3,66 @@ import { env } from "./config/env.js";
 import { connectMongo } from "./db/mongo.js";
 import { connectRedis, redisBackend } from "./redis/client.js";
 import { connectSearch, searchReady } from "./modules/search/search.service.js";
-import { initQueues } from "./queues/listingQueue.js";
 import { initSocket } from "./modules/chat/socket.js";
 import { initFcm, fcmReady } from "./modules/notifications/fcm.service.js";
 import { logger } from "./utils/logger.js";
 import { dispatchDueNotificationCampaigns } from "./modules/admin/admin.platform.service.js";
+import { purgeExpiredAccountDeletions } from "./modules/users/users.service.js";
+import { expireDuePremium } from "./modules/premium/premium.service.js";
+import { expireDueCampaigns } from "./modules/boost/boost.service.js";
+import mongoose from "mongoose";
 import http from "http";
 
-function startNotificationScheduler() {
-  const tick = () => {
-    void dispatchDueNotificationCampaigns().catch((err) => {
-      logger.error("Failed to send scheduled notifications", {
-        err: err instanceof Error ? err.message : String(err),
+const timers: NodeJS.Timeout[] = [];
+
+function startBackgroundJobs() {
+  const every = (label: string, ms: number, job: () => Promise<unknown>) => {
+    const tick = () => {
+      void job().catch((err) => {
+        logger.error(`Background job failed: ${label}`, {
+          err: err instanceof Error ? err.message : String(err),
+        });
       });
-    });
+    };
+    tick();
+    timers.push(setInterval(tick, ms));
   };
-  tick();
-  setInterval(tick, 60_000);
+  every("scheduled notifications", 60_000, dispatchDueNotificationCampaigns);
+  every("account deletions", 60 * 60_000, () => purgeExpiredAccountDeletions(200));
+  every("premium expiry", 10 * 60_000, expireDuePremium);
+  every("boost expiry", 10 * 60_000, expireDueCampaigns);
 }
+
+process.on("unhandledRejection", (reason) => {
+  logger.error("Unhandled promise rejection", {
+    err: reason instanceof Error ? reason.message : String(reason),
+  });
+});
 
 async function main() {
   await connectMongo();
   await connectRedis();
-  initQueues();
   await connectSearch();
   initFcm();
-  startNotificationScheduler();
+  startBackgroundJobs();
 
   const app = createApp();
   const server = http.createServer(app);
   initSocket(server);
+
+  let shuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    logger.info(`${signal} received — shutting down`);
+    timers.forEach((t) => clearInterval(t));
+    setTimeout(() => process.exit(1), 10_000).unref();
+    server.close(() => {
+      void mongoose.disconnect().finally(() => process.exit(0));
+    });
+  };
+  process.on("SIGTERM", () => shutdown("SIGTERM"));
+  process.on("SIGINT", () => shutdown("SIGINT"));
 
   server.listen(env.PORT, "0.0.0.0", () => {
     logger.info(`listifys-api listening on :${env.PORT}`, {

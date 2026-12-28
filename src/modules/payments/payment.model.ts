@@ -60,7 +60,6 @@ const paymentSchema = new Schema(
     },
     providerOrderId: { type: String, default: "", index: true },
     providerPaymentId: { type: String, default: "", index: true },
-    providerClientSecret: { type: String, default: "" },
     metadata: { type: Schema.Types.Mixed, default: {} },
     succeededAt: Date,
     refundedAt: Date,

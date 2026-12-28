@@ -9,6 +9,7 @@ import { startConversation } from "../chat/chat.service.js";
 import { createNotification } from "../notifications/notification.service.js";
 import { absolutizeMediaUrl } from "../../utils/mediaUrl.js";
 import { maxOfferAmount, offerLimitLabel } from "./offerLimits.js";
+import { isEitherBlocked } from "../users/users.service.js";
 
 function assertOfferAmount(amount: number, currency?: string | null) {
   if (!Number.isFinite(amount) || amount <= 0 || amount > maxOfferAmount(currency)) {
@@ -38,8 +39,19 @@ function formatTime(date?: Date | null) {
   return date.toLocaleDateString([], { month: "short", day: "numeric" });
 }
 
-async function serialize(doc: InstanceType<typeof ListingOffer>, viewerId: string) {
-  const [buyer, seller] = await Promise.all([User.findById(doc.buyer), User.findById(doc.seller)]);
+type OfferUser = { name?: string | null; avatar?: string | null };
+
+async function serialize(
+  doc: InstanceType<typeof ListingOffer>,
+  viewerId: string,
+  users?: Map<string, OfferUser>,
+) {
+  const [buyer, seller] = users
+    ? [users.get(doc.buyer.toString()), users.get(doc.seller.toString())]
+    : await Promise.all([
+        User.findById(doc.buyer).select("name avatar").lean(),
+        User.findById(doc.seller).select("name avatar").lean(),
+      ]);
   const createdAt =
     (doc as InstanceType<typeof ListingOffer> & { createdAt?: Date }).createdAt || new Date();
   const viewerIsSeller = doc.seller.toString() === viewerId;
@@ -72,7 +84,12 @@ export async function listOffers(userId: string) {
   })
     .sort({ createdAt: -1 })
     .limit(100);
-  return Promise.all(rows.map((row) => serialize(row, userId)));
+  const ids = [...new Set(rows.flatMap((row) => [row.buyer.toString(), row.seller.toString()]))];
+  const people = await User.find({ _id: { $in: ids } })
+    .select("name avatar")
+    .lean();
+  const users = new Map<string, OfferUser>(people.map((u) => [u._id.toString(), u]));
+  return Promise.all(rows.map((row) => serialize(row, userId, users)));
 }
 
 export async function createOffer(buyerId: string, input: z.infer<typeof createOfferSchema>) {
@@ -83,11 +100,29 @@ export async function createOffer(buyerId: string, input: z.infer<typeof createO
   if (!listing || listing.status === "removed") {
     throw new AppError(404, "Listing not found", "NOT_FOUND");
   }
+  if (listing.status !== "active" || (listing.intent || "sale") !== "sale") {
+    throw new AppError(400, "This ad isn't accepting offers", "VALIDATION_ERROR");
+  }
   const sellerId = listing.seller.toString();
   if (sellerId === buyerId) {
     throw new AppError(400, "Cannot offer on your own listing", "VALIDATION_ERROR");
   }
+  if (await isEitherBlocked(buyerId, sellerId)) {
+    throw new AppError(403, "You can't make an offer to this seller", "BLOCKED");
+  }
   assertOfferAmount(input.amount, listing.currency);
+  const open = await ListingOffer.exists({
+    listing: listing._id,
+    buyer: buyerId,
+    status: { $in: ["pending", "countered"] },
+  });
+  if (open) {
+    throw new AppError(
+      409,
+      "You already have an open offer on this ad. Check your offers to respond.",
+      "OFFER_EXISTS",
+    );
+  }
 
   const offer = await ListingOffer.create({
     listing: listing._id,
@@ -156,42 +191,48 @@ export async function updateOffer(
     throw new AppError(400, "Waiting for the seller to respond", "VALIDATION_ERROR");
   }
 
-  if (input.action === "accept") offer.status = "accepted";
-  if (input.action === "decline") offer.status = "declined";
+  const $set: Record<string, unknown> = {};
+  const $unset: Record<string, 1> = {};
+  if (input.action === "accept") $set.status = "accepted";
+  if (input.action === "decline") $set.status = "declined";
   if (input.action === "counter") {
     if (!input.counterAmount) {
       throw new AppError(400, "Counter amount required", "VALIDATION_ERROR");
     }
     assertOfferAmount(input.counterAmount, offer.currency);
     if (isSeller) {
-      offer.status = "countered";
-      offer.counterAmount = input.counterAmount;
+      $set.status = "countered";
+      $set.counterAmount = input.counterAmount;
     } else {
-      offer.status = "pending";
-      offer.amount = input.counterAmount;
-      offer.counterAmount = undefined;
+      $set.status = "pending";
+      $set.amount = input.counterAmount;
+      $unset.counterAmount = 1;
     }
-    if (input.message) offer.message = input.message;
+    if (input.message) $set.message = input.message;
   }
-  const buyerCountered = isBuyer && input.action === "counter";
-  await offer.save();
-  if (buyerCountered) {
-    await ListingOffer.updateOne({ _id: offer._id }, { $unset: { counterAmount: 1 } });
+  // Only apply if nobody else responded first (e.g. both sides tapping at once).
+  const saved = await ListingOffer.findOneAndUpdate(
+    { _id: offer._id, status: offer.status },
+    Object.keys($unset).length ? { $set, $unset } : { $set },
+    { new: true },
+  );
+  if (!saved) {
+    throw new AppError(409, "This offer was just updated. Refresh and try again.", "CONFLICT");
   }
 
-  const agreed = offer.counterAmount || offer.amount;
+  const agreed = saved.counterAmount || saved.amount;
   const otherId = isSeller ? buyerId : sellerId;
-  const title = `Offer ${offer.status} — ${offer.listingTitle}`;
+  const title = `Offer ${saved.status} — ${saved.listingTitle}`;
   const body = isSeller
-    ? offer.status === "countered"
-      ? `The seller countered at ${offer.currency} ${offer.counterAmount}. You can accept, decline, or counter again.`
-      : offer.status === "accepted"
-        ? `The seller accepted your offer of ${offer.currency} ${agreed}.`
+    ? saved.status === "countered"
+      ? `The seller countered at ${saved.currency} ${saved.counterAmount}. You can accept, decline, or counter again.`
+      : saved.status === "accepted"
+        ? `The seller accepted your offer of ${saved.currency} ${agreed}.`
         : "The seller declined your offer."
-    : offer.status === "pending"
-      ? `The buyer countered at ${offer.currency} ${offer.amount}. You can accept, decline, or counter again.`
-      : offer.status === "accepted"
-        ? `The buyer accepted your counter of ${offer.currency} ${agreed}.`
+    : saved.status === "pending"
+      ? `The buyer countered at ${saved.currency} ${saved.amount}. You can accept, decline, or counter again.`
+      : saved.status === "accepted"
+        ? `The buyer accepted your counter of ${saved.currency} ${agreed}.`
         : "The buyer declined your counter.";
 
   await createNotification({
@@ -200,8 +241,8 @@ export async function updateOffer(
     title,
     body,
     href: "/profile?tab=offers",
-    image: offer.listingImage,
+    image: saved.listingImage,
   });
 
-  return serialize(offer, userId);
+  return serialize(saved, userId);
 }

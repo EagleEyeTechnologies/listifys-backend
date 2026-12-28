@@ -1,6 +1,7 @@
 import mongoose from "mongoose";
 import { BoostCampaign } from "./boostCampaign.model.js";
 import { Payment } from "../payments/payment.model.js";
+import { claimPaymentSuccess } from "../payments/claimPayment.js";
 import { Listing } from "../listings/listing.model.js";
 import { AppError } from "../../utils/AppError.js";
 import { logger } from "../../utils/logger.js";
@@ -12,7 +13,6 @@ export async function createPendingBoostCheckout(input: {
   listingId: string;
   provider: "razorpay" | "stripe";
   providerOrderId?: string;
-  providerClientSecret?: string;
   providerPaymentId?: string;
 }) {
   if (!mongoose.isValidObjectId(input.listingId)) {
@@ -58,7 +58,6 @@ export async function createPendingBoostCheckout(input: {
     listingId: listing._id,
     providerOrderId: input.providerOrderId || "",
     providerPaymentId: input.providerPaymentId || "",
-    providerClientSecret: input.providerClientSecret || "",
     metadata: {},
   });
 
@@ -69,18 +68,13 @@ export async function createPendingBoostCheckout(input: {
 }
 
 export async function activateBoostFromPayment(paymentId: string) {
-  const payment = await Payment.findById(paymentId);
+  const payment = await claimPaymentSuccess(paymentId);
   if (!payment) {
-    throw new AppError(404, "Payment not found", "NOT_FOUND");
+    const current = await Payment.findById(paymentId);
+    if (!current) throw new AppError(404, "Payment not found", "NOT_FOUND");
+    const existing = current.campaignId ? await BoostCampaign.findById(current.campaignId) : null;
+    return { payment: current, campaign: existing, already: true as const };
   }
-  if (payment.status === "succeeded") {
-    const existing = payment.campaignId ? await BoostCampaign.findById(payment.campaignId) : null;
-    return { payment, campaign: existing, already: true as const };
-  }
-
-  payment.status = "succeeded";
-  payment.succeededAt = new Date();
-  await payment.save();
 
   const campaign = payment.campaignId ? await BoostCampaign.findById(payment.campaignId) : null;
 

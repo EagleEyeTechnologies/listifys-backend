@@ -41,6 +41,9 @@ function toPublicListing(doc: InstanceType<typeof Listing>) {
   };
 }
 
+/** Oldest saves drop off past this many. */
+const MAX_SAVED = 500;
+
 function savedTimes(raw: unknown): Record<string, string> {
   if (!raw || typeof raw !== "object") return {};
   const out: Record<string, string> = {};
@@ -92,12 +95,16 @@ export async function toggleSaved(userId: string, listingId: string) {
     delete times[listingId];
     saved = false;
   } else {
-    // Prefer validating ObjectId listings; still allow string ids for client mocks during hybrid
-    if (mongoose.isValidObjectId(listingId)) {
-      const listing = await Listing.findById(listingId);
-      if (!listing || listing.status === "removed") {
-        throw new AppError(404, "Listing not found", "NOT_FOUND");
-      }
+    if (!/^[a-f\d]{24}$/i.test(listingId)) {
+      throw new AppError(400, "Invalid listing id", "VALIDATION_ERROR");
+    }
+    const listing = await Listing.findById(listingId).select("status");
+    if (!listing || listing.status === "removed") {
+      throw new AppError(404, "Listing not found", "NOT_FOUND");
+    }
+    if (ids.length >= MAX_SAVED) {
+      const dropped = ids.splice(MAX_SAVED - 1);
+      for (const id of dropped) delete times[id];
     }
     ids.unshift(listingId);
     times[listingId] = new Date().toISOString();

@@ -42,6 +42,8 @@ const envSchema = z.object({
   AWS_REGION: z.string().default("us-east-1"),
   AWS_S3_BUCKET_NAME: z.string().optional(),
   AWS_S3_BUCKET_URL: z.string().optional(),
+  /** Public CDN origin for the bucket (e.g. https://media.listifys.com). Preferred over AWS_S3_BUCKET_URL. */
+  AWS_CLOUDFRONT_URL: z.string().optional(),
   FIREBASE_PROJECT_ID: z.string().optional(),
   FIREBASE_CLIENT_EMAIL: z.string().optional(),
   FIREBASE_PRIVATE_KEY: z.string().optional(),
@@ -106,6 +108,14 @@ const envSchema = z.object({
   RAZORPAY_KEY_ID: z.string().optional(),
   RAZORPAY_KEY_SECRET: z.string().optional(),
   RAZORPAY_WEBHOOK_SECRET: z.string().optional(),
+  RAZORPAY_ROUTE_ENABLED: z
+    .string()
+    .optional()
+    .transform((v) => String(v || "false").toLowerCase() === "true"),
+  RAZORPAYX_ACCOUNT_NUMBER: z.string().optional(),
+  RAZORPAYX_KEY_ID: z.string().optional(),
+  RAZORPAYX_KEY_SECRET: z.string().optional(),
+  RAZORPAYX_WEBHOOK_SECRET: z.string().optional(),
   STRIPE_ENABLED: z
     .string()
     .optional()
@@ -113,6 +123,15 @@ const envSchema = z.object({
   STRIPE_SECRET_KEY: z.string().optional(),
   STRIPE_PUBLISHABLE_KEY: z.string().optional(),
   STRIPE_WEBHOOK_SECRET: z.string().optional(),
+  STRIPE_CONNECT_WEBHOOK_SECRET: z.string().optional(),
+  STRIPE_CONNECT_ENABLED: z
+    .string()
+    .optional()
+    .transform((v) => String(v || "false").toLowerCase() === "true"),
+  STRIPE_CONNECT_RETURN_URL: z.string().optional(),
+  STRIPE_CONNECT_REFRESH_URL: z.string().optional(),
+  /** Platform cut of event ticket net sales (0–100). Default 10. */
+  EVENT_TICKET_PLATFORM_FEE_PERCENT: z.coerce.number().min(0).max(100).default(10),
 });
 
 export type Env = z.infer<typeof envSchema>;
@@ -130,6 +149,12 @@ function parseEnv(): Env {
       throw new Error(
         "Invalid environment: JWT secrets look like development placeholders — set strong production secrets",
       );
+    }
+    if (data.JWT_ACCESS_SECRET.length < 32 || data.JWT_REFRESH_SECRET.length < 32) {
+      throw new Error("Invalid environment: JWT secrets must be at least 32 characters");
+    }
+    if (data.JWT_ACCESS_SECRET === data.JWT_REFRESH_SECRET) {
+      throw new Error("Invalid environment: JWT access and refresh secrets must differ");
     }
     if (/localhost|127\.0\.0\.1/i.test(data.CLIENT_URL)) {
       throw new Error(
@@ -154,14 +179,4 @@ export function getOwnerEmails(): string[] {
 export function isOwnerEmail(email: string | null | undefined): boolean {
   if (!email) return false;
   return getOwnerEmails().includes(email.trim().toLowerCase());
-}
-
-/** @deprecated Use getOwnerEmails / isOwnerEmail */
-export function getAdminEmails(): string[] {
-  return getOwnerEmails();
-}
-
-/** @deprecated Use isOwnerEmail */
-export function isAdminEmail(email: string | null | undefined): boolean {
-  return isOwnerEmail(email);
 }

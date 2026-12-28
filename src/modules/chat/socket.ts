@@ -37,10 +37,13 @@ async function emitTypingToPeers(
   event: "typing:start" | "typing:stop",
   payload: Record<string, unknown>,
 ) {
-  socket.to(`conversation:${conversationId}`).emit(event, payload);
   try {
-    const convo = await Conversation.findById(conversationId).select("participants").lean();
-    for (const pid of convo?.participants || []) {
+    const convo = await Conversation.findOne({ _id: conversationId, participants: userId })
+      .select("participants")
+      .lean();
+    if (!convo) return;
+    socket.to(`conversation:${conversationId}`).emit(event, payload);
+    for (const pid of convo.participants || []) {
       const pidStr = String(pid);
       if (pidStr && pidStr !== userId) {
         io?.to(`user:${pidStr}`).emit(event, payload);
@@ -75,6 +78,7 @@ export function initSocket(httpServer: HttpServer) {
         const payload = verifyAccessToken(token);
         await assertAccessSession(payload);
         socket.data.userId = payload.sub;
+        socket.data.tokenPayload = payload;
         next();
       } catch {
         next(new Error("UNAUTHORIZED"));
@@ -101,6 +105,28 @@ export function initSocket(httpServer: HttpServer) {
     });
 
     logger.info("socket connected", { userId, id: socket.id });
+
+    // Per-socket flood guard, plus a periodic re-check so a logged-out or banned
+    // session cannot keep using an already-open socket.
+    let windowStart = Date.now();
+    let eventsInWindow = 0;
+    let sessionCheckedAt = Date.now();
+    socket.use((_packet, next) => {
+      const now = Date.now();
+      if (now - windowStart > 10_000) {
+        windowStart = now;
+        eventsInWindow = 0;
+      }
+      eventsInWindow += 1;
+      if (eventsInWindow > 80) return next(new Error("RATE_LIMITED"));
+      if (now - sessionCheckedAt < 60_000) return next();
+      sessionCheckedAt = now;
+      void assertAccessSession(socket.data.tokenPayload)
+        .then(() => next())
+        .catch(() => {
+          socket.disconnect(true);
+        });
+    });
 
     socket.on("conversation:join", async (conversationId: unknown) => {
       if (typeof conversationId !== "string" || conversationId.length > 64) {

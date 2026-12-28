@@ -7,6 +7,11 @@ const platformSettingsSchema = new Schema(
       type: [{ type: String, enum: ["IN", "US", "CA"] }],
       default: ["IN", "US", "CA"],
     },
+    indiaPaymentProvider: {
+      type: String,
+      enum: ["razorpay", "stripe"],
+      default: "razorpay",
+    },
   },
   { timestamps: true },
 );

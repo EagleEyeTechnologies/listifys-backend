@@ -18,6 +18,11 @@ import { AppUpdateConfig } from "./appUpdateConfig.model.js";
 import { ModerationReport } from "./moderationReport.model.js";
 import { NotificationCampaign } from "./notificationCampaign.model.js";
 import { PlatformSettings } from "./platformSettings.model.js";
+import {
+  providerReadiness,
+  setIndiaPaymentProviderCache,
+  type IndiaPaymentProvider,
+} from "../payments/payments.service.js";
 import { syncFlaggedReviewsToModeration, notifyModerationDecision } from "./report.service.js";
 import { logAdminActivity } from "./adminActivity.util.js";
 
@@ -72,7 +77,12 @@ function maskIp(ip?: string) {
   return ip.slice(0, 8) + "•••";
 }
 
+let ownersSyncedAt = 0;
+
+/** Mirrors OWNER_EMAILS into AdminAccount; owners removed from the env lose access. */
 export async function syncAdminAccountsFromEnv() {
+  if (Date.now() - ownersSyncedAt < 5 * 60_000) return;
+  ownersSyncedAt = Date.now();
   const emails = getOwnerEmails();
   for (const email of emails) {
     await AdminAccount.updateOne(
@@ -84,6 +94,10 @@ export async function syncAdminAccountsFromEnv() {
       { upsert: true },
     );
   }
+  await AdminAccount.updateMany(
+    { role: "owner", email: { $nin: emails } },
+    { $set: { isActive: false } },
+  );
 }
 
 export async function touchAdminLogin(email: string) {
@@ -293,19 +307,29 @@ export async function patchModerationReport(
     }
     if (action === "pause_listing" && report.listingId) {
       const { Listing } = await import("../listings/listing.model.js");
-      await Listing.findByIdAndUpdate(report.listingId, { status: "paused" });
+      await Listing.findByIdAndUpdate(report.listingId, {
+        status: "paused",
+        moderationHold: true,
+      });
     }
     if (action === "remove_listing" && report.listingId) {
       const { Listing } = await import("../listings/listing.model.js");
-      await Listing.findByIdAndUpdate(report.listingId, { status: "removed" });
+      await Listing.findByIdAndUpdate(report.listingId, {
+        status: "removed",
+        moderationHold: true,
+      });
     }
     if (action === "hide_review" && report.reviewId) {
       const { SellerReview } = await import("../reviews/sellerReview.model.js");
       await SellerReview.findByIdAndUpdate(report.reviewId, { status: "hidden" });
     }
     if (action === "deactivate_user" && report.userId) {
-      const { User } = await import("../users/user.model.js");
-      await User.findByIdAndUpdate(report.userId, { isActive: false });
+      const { patchAdminUser } = await import("./admin.service.js");
+      await patchAdminUser(
+        String(report.userId),
+        { isActive: false },
+        { isOwner: req.isOwner, userId: req.userId },
+      );
     }
   }
 
@@ -606,10 +630,25 @@ export async function createNotificationCampaign(
 
 export async function sendNotificationCampaign(req: Request, id: string) {
   if (!mongoose.isValidObjectId(id)) throw new AppError(400, "Invalid id", "VALIDATION_ERROR");
-  const doc = await NotificationCampaign.findById(id);
-  if (!doc) throw new AppError(404, "Campaign not found", "NOT_FOUND");
-  if (doc.status === "sent") throw new AppError(400, "Already sent", "VALIDATION_ERROR");
-  const count = await deliverCampaign(doc);
+  const existing = await NotificationCampaign.findById(id).select("status").lean();
+  if (!existing) throw new AppError(404, "Campaign not found", "NOT_FOUND");
+  // Claim first so a double click (or the scheduler) can't send it twice.
+  const doc = await NotificationCampaign.findOneAndUpdate(
+    { _id: id, status: { $ne: "sent" } },
+    { $set: { status: "sent", sentAt: new Date() } },
+    { returnDocument: "after" },
+  );
+  if (!doc) throw new AppError(400, "Already sent", "VALIDATION_ERROR");
+  let count: number;
+  try {
+    count = await deliverCampaign(doc);
+  } catch (err) {
+    await NotificationCampaign.updateOne(
+      { _id: doc._id },
+      { $set: { status: existing.status }, $unset: { sentAt: 1 } },
+    );
+    throw err;
+  }
   await logAdminActivity(req, {
     action: "Sent notification",
     target: doc.title,
@@ -810,7 +849,41 @@ export async function getAdminSettings(req: Request) {
     name: user.name || "",
     countryCode: user.countryCode || "IN",
     enabledMarkets: settings.enabledMarkets || ["IN", "US", "CA"],
+    indiaPaymentProvider: (settings.indiaPaymentProvider || "razorpay") as IndiaPaymentProvider,
+    providersConfigured: providerReadiness(),
   };
+}
+
+export const updatePaymentProviderSchema = z.object({
+  indiaPaymentProvider: z.enum(["razorpay", "stripe"]),
+});
+
+export async function updateIndiaPaymentProvider(
+  req: Request,
+  body: z.infer<typeof updatePaymentProviderSchema>,
+) {
+  const ready = providerReadiness();
+  if (!ready[body.indiaPaymentProvider]) {
+    const name = body.indiaPaymentProvider === "stripe" ? "Stripe" : "Razorpay";
+    throw new AppError(
+      400,
+      `${name} is not configured on the server. Set its keys and enable flag in the server environment first.`,
+      "VALIDATION_ERROR",
+    );
+  }
+  const settings = await PlatformSettings.findOneAndUpdate(
+    { key: "default" },
+    { indiaPaymentProvider: body.indiaPaymentProvider },
+    { upsert: true, new: true },
+  );
+  const value = (settings.indiaPaymentProvider || "razorpay") as IndiaPaymentProvider;
+  setIndiaPaymentProviderCache(value);
+  await logAdminActivity(req, {
+    action: "Changed India payment provider",
+    target: value,
+    section: "Settings",
+  });
+  return { indiaPaymentProvider: value, providersConfigured: ready };
 }
 
 export const updatePasswordSchema = z

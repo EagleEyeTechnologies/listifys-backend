@@ -34,8 +34,13 @@ const S3_KEY_PREFIXES = [
   "storage/",
 ];
 
+/** Public origin that new uploads are served from (CloudFront first, then the bucket URL). */
+export function mediaBaseUrl(): string {
+  return (env.AWS_CLOUDFRONT_URL || env.AWS_S3_BUCKET_URL || "").trim().replace(/\/$/, "");
+}
+
 function s3Base() {
-  return (env.AWS_S3_BUCKET_URL || "").replace(/\/$/, "");
+  return mediaBaseUrl();
 }
 
 function isLocalPublicAsset(path: string) {

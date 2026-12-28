@@ -7,9 +7,6 @@
 #
 # Run API (default):
 #   docker run --env-file .env -p 5001:5001 listifys-api
-#
-# Run BullMQ worker (same image):
-#   docker run --env-file .env listifys-api node dist/worker.js
 # =============================================================================
 
 # -----------------------------------------------------------------------------

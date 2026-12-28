@@ -41,6 +41,23 @@ function loadKeys(): VapidKeys {
   return keys;
 }
 
+const PUSH_SERVICE_HOSTS = [
+  /(^|\.)googleapis\.com$/,
+  /(^|\.)push\.services\.mozilla\.com$/,
+  /(^|\.)notify\.windows\.com$/,
+  /(^|\.)push\.apple\.com$/,
+];
+
+/** Only deliver to real browser push services — a stored subscription must not make us call arbitrary URLs. */
+function isTrustedPushEndpoint(endpoint: string) {
+  try {
+    const url = new URL(endpoint);
+    return url.protocol === "https:" && PUSH_SERVICE_HOSTS.some((re) => re.test(url.hostname));
+  } catch {
+    return false;
+  }
+}
+
 export async function sendWebPush(
   subscriptionJson: string,
   payload: { title: string; body: string; href?: string },
@@ -52,7 +69,7 @@ export async function sendWebPush(
   } catch {
     return "invalid";
   }
-  if (!subscription?.endpoint) return "invalid";
+  if (!subscription?.endpoint || !isTrustedPushEndpoint(subscription.endpoint)) return "invalid";
   try {
     await webpush.sendNotification(
       subscription,

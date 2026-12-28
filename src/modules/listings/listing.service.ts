@@ -13,7 +13,6 @@ import {
   removeListingFromIndex,
   searchListingIds,
 } from "../search/search.service.js";
-import { enqueueListingSideEffect } from "../../queues/listingQueue.js";
 import { notifyFollowersOfNewListing } from "./listingFollowers.js";
 import { isMongoObjectId, listingSlugFrom } from "../../utils/slug.js";
 import { absolutizeMediaUrl } from "../../utils/mediaUrl.js";
@@ -25,7 +24,8 @@ import {
   parseEventStartsAt,
 } from "../event-tickets/eventDate.js";
 import { computeInventory, syncEventInventory } from "../event-tickets/eventInventory.js";
-import { normalizeRefundPolicy } from "../event-tickets/refundPolicy.js";
+import { env } from "../../config/env.js";
+import { sanitizeListingExtras } from "./listingExtras.js";
 
 const LISTINGS_CACHE_VER = "listings:catalog-ver";
 const LISTINGS_CACHE_TTL = 90;
@@ -89,23 +89,36 @@ async function sweepEndedEvents() {
   void invalidateListingsCache();
 }
 
+const mediaUrlSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(2000)
+  .refine(
+    (url) =>
+      /^https:\/\//i.test(url) ||
+      (url.startsWith("/") && !url.startsWith("//")) ||
+      (env.NODE_ENV !== "production" && /^http:\/\//i.test(url)),
+    "Invalid media URL",
+  );
+
 export const createListingSchema = z.object({
-  title: z.string().min(3).max(200),
-  description: z.string().min(10).max(10000),
+  title: z.string().trim().min(3).max(200),
+  description: z.string().trim().min(10).max(10000),
   category: z.enum(CATEGORY_SLUGS),
-  subcategory: z.string().optional(),
-  subSubcategory: z.string().optional(),
+  subcategory: z.string().trim().max(120).optional(),
+  subSubcategory: z.string().trim().max(120).optional(),
   intent: z.enum(["sale", "wanted", "free"]).optional(),
   price: z.number().finite().min(0).max(999_999_999_999),
-  currency: z.string().optional(),
-  condition: z.string().optional(),
-  images: z.array(z.string().min(1)).max(20).optional(),
-  video: z.string().max(2000).optional(),
-  location: z.string().min(2),
-  city: z.string().min(2),
+  /** Ignored — currency always follows the seller's market. */
+  currency: z.string().max(3).optional(),
+  condition: z.string().trim().max(80).optional(),
+  images: z.array(mediaUrlSchema).max(20).optional(),
+  video: z.union([mediaUrlSchema, z.literal("")]).optional(),
+  location: z.string().trim().min(2).max(300),
+  city: z.string().trim().min(2).max(120),
   lat: z.number().min(-90).max(90).optional(),
   lng: z.number().min(-180).max(180).optional(),
-  featured: z.boolean().optional(),
   extras: z.record(z.unknown()).optional(),
 });
 
@@ -116,19 +129,6 @@ function eventStartIsUpcoming(extras: Record<string, unknown>, countryCode?: str
   now.setSeconds(0, 0);
   start.setSeconds(0, 0);
   return start.getTime() >= now.getTime();
-}
-
-/** Store only a well-formed refund policy on events. */
-function withCleanRefundPolicy(extras?: Record<string, unknown>) {
-  const event = extras?.event;
-  if (!extras || !event || typeof event !== "object" || !("refundPolicy" in event)) return extras;
-  return {
-    ...extras,
-    event: {
-      ...(event as Record<string, unknown>),
-      refundPolicy: normalizeRefundPolicy((event as Record<string, unknown>).refundPolicy),
-    },
-  };
 }
 
 function assertEventFields(
@@ -169,26 +169,26 @@ export const updateListingSchema = createListingSchema.partial().extend({
 export const listQuerySchema = z.object({
   category: z.enum(CATEGORY_SLUGS).optional(),
   intent: z.enum(["sale", "wanted", "free"]).optional(),
-  type: z.string().optional(),
-  city: z.string().optional(),
+  type: z.string().max(40).optional(),
+  city: z.string().max(120).optional(),
   /** Most specific name of the place being browsed (e.g. "Uppal"); matches ads without a map pin. */
   place: z.string().max(120).optional(),
-  q: z.string().optional(),
+  q: z.string().trim().max(100).optional(),
   /** Jobs by this company (case-insensitive); ads without a company name match the poster's name. */
   company: z.string().trim().max(200).optional(),
   /** Only sellers whose average published review rating is at least this many stars. */
   minRating: z.coerce.number().min(0).max(5).optional(),
   status: z.enum(["active", "sold", "paused", "expired", "removed"]).optional().default("active"),
-  lat: z.coerce.number().optional(),
-  lng: z.coerce.number().optional(),
+  lat: z.coerce.number().min(-90).max(90).optional(),
+  lng: z.coerce.number().min(-180).max(180).optional(),
   radiusMiles: z.coerce.number().min(1).max(500).optional(),
   sort: z
     .enum(["latest", "oldest", "price-asc", "price-desc", "nearest"])
     .optional()
     .default("latest"),
-  page: z.coerce.number().min(1).default(1),
-  limit: z.coerce.number().min(1).max(500).default(20),
-  sellerId: z.string().optional(),
+  page: z.coerce.number().int().min(1).max(1000).default(1),
+  limit: z.coerce.number().int().min(1).max(100).default(20),
+  sellerId: z.string().max(64).optional(),
 });
 
 function normalizeImages(raw: unknown): string[] {
@@ -291,7 +291,8 @@ export async function createListing(
 ) {
   const seller = await User.findById(sellerId);
   if (!seller) throw new AppError(401, "Seller not found", "UNAUTHORIZED");
-  assertEventFields(input, countryCode);
+  const extras = sanitizeListingExtras(input.category, input.extras);
+  assertEventFields({ category: input.category, extras }, countryCode);
 
   const id = new mongoose.Types.ObjectId();
   const slug = listingSlugFrom(input.title, id.toString());
@@ -299,16 +300,25 @@ export async function createListing(
 
   const listing = await Listing.create({
     _id: id,
-    ...input,
     slug,
+    title: input.title,
+    description: input.description,
+    category: input.category,
+    subcategory: input.subcategory || "",
+    subSubcategory: input.subSubcategory || "",
+    intent: input.intent || "sale",
+    price: input.price,
     currency: currencyFor(countryCode),
     countryCode,
+    condition: input.condition || "",
     images: input.images || [],
+    video: input.video || "",
+    location: input.location,
+    city: input.city,
     seller: seller._id,
     sellerName: seller.name || "",
     sellerAvatar: seller.avatar || "",
-    intent: input.intent || "sale",
-    extras: withCleanRefundPolicy(input.extras) || {},
+    extras,
     coordinates,
   });
   if (listing.category === "events") {
@@ -322,7 +332,6 @@ export async function createListing(
   } catch {
     /* listing is saved; search index can catch up later */
   }
-  await enqueueListingSideEffect("created", listing._id.toString());
   void invalidateListingsCache();
   void notifyFollowersOfNewListing({
     sellerId,
@@ -367,15 +376,13 @@ export async function getListingById(idOrSlug: string, viewerId?: string, anonVi
   if (!listing) {
     listing = await Listing.findOne({ slug: key.toLowerCase() });
   }
-  // Before/during slug backfill: resolve `title-slug-{last6}` via ObjectId suffix
+  // A shared link with an edited title part still resolves by its `-{last6}` id suffix.
   if (!listing) {
     const short = key.match(/-([a-f0-9]{6})$/i)?.[1]?.toLowerCase();
     if (short) {
       listing = await Listing.findOne({
+        slug: new RegExp(`-${short}$`),
         status: { $ne: "removed" },
-        $expr: {
-          $eq: [{ $substrCP: [{ $toString: "$_id" }, 18, 6] }, short],
-        },
       });
     }
   }
@@ -461,15 +468,34 @@ export async function updateListing(
   if (listing.seller.toString() !== sellerId) {
     throw new AppError(403, "Not listing owner", "FORBIDDEN");
   }
-  if (input.extras) {
-    assertEventFields(
-      {
-        category: input.category || listing.category,
-        extras: input.extras,
-      },
-      listing.countryCode,
+  if (listing.moderationHold && input.status !== undefined && input.status !== listing.status) {
+    throw new AppError(
+      403,
+      "This ad was paused by our team. Contact support to restore it.",
+      "MODERATION_HOLD",
     );
   }
+
+  const category = (input.category ?? listing.category) as (typeof CATEGORY_SLUGS)[number];
+  const categoryChanged = category !== listing.category;
+  if (categoryChanged && listing.category === "events") {
+    const { EventBooking } = await import("../event-tickets/eventBooking.model.js");
+    if (await EventBooking.exists({ listingId: listing._id })) {
+      throw new AppError(
+        400,
+        "This event has bookings, so its category can't be changed",
+        "VALIDATION",
+      );
+    }
+  }
+  const extras =
+    input.extras !== undefined || categoryChanged
+      ? sanitizeListingExtras(
+          category,
+          input.extras ?? ((listing.extras || {}) as Record<string, unknown>),
+        )
+      : undefined;
+  if (extras) assertEventFields({ category, extras }, listing.countryCode);
 
   const $set: Record<string, unknown> = {};
   const fields = [
@@ -485,17 +511,12 @@ export async function updateListing(
     "video",
     "location",
     "city",
-    "featured",
-    "extras",
     "status",
   ] as const;
   for (const key of fields) {
     if (input[key] !== undefined) $set[key] = input[key];
   }
-  if (input.extras) $set.extras = withCleanRefundPolicy(input.extras);
-  if (input.currency !== undefined) {
-    $set.currency = currencyFor(listing.countryCode as "US" | "CA" | "IN");
-  }
+  if (extras) $set.extras = extras;
   const placeChanged =
     (input.location !== undefined && input.location !== listing.location) ||
     (input.city !== undefined && input.city !== listing.city);
@@ -521,7 +542,7 @@ export async function updateListing(
   if (!updated) {
     throw new AppError(404, "Listing not found", "NOT_FOUND");
   }
-  if (updated.category === "events" && input.extras) {
+  if (updated.category === "events" && extras) {
     await syncEventInventory(updated._id);
     updated = (await Listing.findById(updated._id)) || updated;
   }
@@ -530,7 +551,6 @@ export async function updateListing(
   } catch {
     /* status already persisted; search index can lag */
   }
-  await enqueueListingSideEffect("updated", updated._id.toString());
   void invalidateListingsCache();
   return toPublic(updated);
 }
@@ -546,7 +566,6 @@ export async function softDeleteListing(id: string, sellerId: string) {
   listing.status = "removed";
   await listing.save();
   await removeListingFromIndex(id);
-  await enqueueListingSideEffect("removed", id);
   void invalidateListingsCache();
   return { id };
 }
@@ -739,8 +758,9 @@ async function applyKeywordSearch(
   const tokens = q
     .split(/[^a-z0-9]+/i)
     .map((token) => token.trim())
-    .filter((token) => token.length > 1);
-  const words = tokens.length ? tokens : [q];
+    .filter((token) => token.length > 1)
+    .slice(0, 8);
+  const words = tokens.length ? tokens : [q.slice(0, 40)];
   const clauses = words.map((word) => {
     const lower = word.toLowerCase();
     const forms = [lower];
@@ -758,14 +778,19 @@ async function applyKeywordSearch(
         { subSubcategory: rx },
         { city: rx },
         { location: rx },
-        { "extras.vehicle.color": rx },
         { "extras.vehicle.brand": rx },
-        { "extras.fashion.color": rx },
-        { "extras.fashion.brand": rx },
+        { "extras.vehicle.model": rx },
+        { "extras.vehicle.color": rx },
         { "extras.electronics.brand": rx },
+        { "extras.electronics.model": rx },
         { "extras.mobile.brand": rx },
+        { "extras.mobile.model": rx },
         { "extras.furniture.brand": rx },
-        { "extras.furniture.color": rx },
+        { "extras.furniture.material": rx },
+        { "extras.fashion.brand": rx },
+        { "extras.fashion.material": rx },
+        { "extras.goods.brand": rx },
+        { "extras.job.companyName": rx },
       ],
     };
   });

@@ -1,5 +1,4 @@
 import { GetObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
-import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import express, { Router } from "express";
 import { z } from "zod";
 import { randomUUID } from "crypto";
@@ -8,7 +7,7 @@ import { asyncHandler } from "../../utils/asyncHandler.js";
 import { requireAuth } from "../../middleware/auth.js";
 import { AppError } from "../../utils/AppError.js";
 import { s3Configured } from "./s3.js";
-import { absolutizeMediaUrl } from "../../utils/mediaUrl.js";
+import { absolutizeMediaUrl, mediaBaseUrl } from "../../utils/mediaUrl.js";
 
 export const mediaRouter = Router();
 export const legacyImagesRouter = Router();
@@ -17,7 +16,9 @@ export const legacyImagesRouter = Router();
 legacyImagesRouter.use((req, res) => {
   const key = String(req.path || "").replace(/^\/+/, "");
   const dest = absolutizeMediaUrl(key);
-  if (!key || !/^https?:\/\//i.test(dest)) {
+  const bucket = mediaBaseUrl();
+  // Only ever redirect into our own bucket, never to a caller-chosen host.
+  if (!key || !bucket || !dest.startsWith(`${bucket}/`) || key.includes("..")) {
     res.status(404).json({
       success: false,
       error: { code: "NOT_FOUND", message: "Image not found" },
@@ -27,11 +28,46 @@ legacyImagesRouter.use((req, res) => {
   res.redirect(302, dest);
 });
 
-const presignSchema = z.object({
-  contentType: z.string().min(3).max(100),
-  ext: z.string().min(1).max(10).optional(),
-  folder: z.enum(["listings", "profiles", "chats"]).optional(),
-});
+/** Uploads we serve back to browsers. SVG/HTML are excluded — they can carry scripts. */
+const ALLOWED_UPLOAD_TYPES: Record<string, string> = {
+  "image/jpeg": "jpg",
+  "image/jpg": "jpg",
+  "image/png": "png",
+  "image/webp": "webp",
+  "image/gif": "gif",
+  "image/heic": "heic",
+  "image/heif": "heif",
+  "image/avif": "avif",
+  "video/mp4": "mp4",
+  "video/quicktime": "mov",
+  "application/pdf": "pdf",
+};
+const EXT_CONTENT_TYPES: Record<string, string> = {
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  png: "image/png",
+  webp: "image/webp",
+  gif: "image/gif",
+  heic: "image/heic",
+  heif: "image/heif",
+  avif: "image/avif",
+  mp4: "video/mp4",
+  mov: "video/quicktime",
+  pdf: "application/pdf",
+};
+
+/** Canonical content type; `application/octet-stream` is resolved from the file extension. */
+function resolveUploadType(rawType: string, rawExt?: string): string | null {
+  const type = rawType.split(";")[0]!.trim().toLowerCase();
+  if (ALLOWED_UPLOAD_TYPES[type]) return type === "image/jpg" ? "image/jpeg" : type;
+  if (type === "application/octet-stream" || !type) {
+    const ext = String(rawExt || "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]/g, "");
+    return EXT_CONTENT_TYPES[ext] || null;
+  }
+  return null;
+}
 
 export { s3Configured };
 
@@ -45,67 +81,15 @@ function s3Client() {
   });
 }
 
-function publicUrlForKey(key: string, uploadUrl?: string) {
-  if (env.AWS_S3_BUCKET_URL) {
-    return `${env.AWS_S3_BUCKET_URL.replace(/\/$/, "")}/${key}`;
-  }
-  if (uploadUrl) return uploadUrl.split("?")[0];
+function publicUrlForKey(key: string) {
+  const base = mediaBaseUrl();
+  if (base) return `${base}/${key}`;
   return `https://${env.AWS_S3_BUCKET_NAME}.s3.${env.AWS_REGION}.amazonaws.com/${key}`;
 }
 
-function normalizeExt(raw: string | undefined, contentType: string) {
-  if (contentType === "video/quicktime") return "mov";
-  if (contentType === "video/mp4") return "mp4";
-  const fromType = contentType.split("/")[1]?.split(";")[0]?.trim();
-  const ext = (raw || fromType || "jpg").toLowerCase().replace(/[^a-z0-9]/g, "");
-  if (!ext || ext.length > 5) return "jpg";
-  if (ext === "jpeg") return "jpg";
-  return ext;
+function extFor(contentType: string) {
+  return ALLOWED_UPLOAD_TYPES[contentType] || "jpg";
 }
-
-mediaRouter.post(
-  "/presign",
-  requireAuth,
-  asyncHandler(async (req, res) => {
-    const parsed = presignSchema.safeParse(req.body);
-    if (!parsed.success) {
-      throw new AppError(400, "Invalid payload", "VALIDATION_ERROR", parsed.error.flatten());
-    }
-
-    const ext = normalizeExt(parsed.data.ext, parsed.data.contentType);
-    const folder = parsed.data.folder || "listings";
-    const key = `${folder}/${req.userId}/${randomUUID()}.${ext}`;
-
-    if (!s3Configured()) {
-      if (env.NODE_ENV === "production") {
-        throw new AppError(503, "Media uploads are not configured (S3)", "S3_NOT_CONFIGURED");
-      }
-      const mockUrl = `https://example-bucket.s3.amazonaws.com/${key}`;
-      return res.json({
-        success: true,
-        data: {
-          uploadUrl: mockUrl,
-          publicUrl: mockUrl,
-          key,
-          mock: true,
-        },
-      });
-    }
-
-    const command = new PutObjectCommand({
-      Bucket: env.AWS_S3_BUCKET_NAME,
-      Key: key,
-      ContentType: parsed.data.contentType,
-    });
-    const uploadUrl = await getSignedUrl(s3Client(), command, { expiresIn: 900 });
-    const publicUrl = publicUrlForKey(key, uploadUrl);
-
-    res.json({
-      success: true,
-      data: { uploadUrl, publicUrl, key, mock: false },
-    });
-  }),
-);
 
 /** S3 key for a URL inside our own bucket; anything else is refused. */
 function ownBucketKey(raw: string): string | null {
@@ -116,6 +100,7 @@ function ownBucketKey(raw: string): string | null {
     return null;
   }
   const bases = [
+    env.AWS_CLOUDFRONT_URL,
     env.AWS_S3_BUCKET_URL,
     `https://${env.AWS_S3_BUCKET_NAME}.s3.${env.AWS_REGION}.amazonaws.com`,
     `https://${env.AWS_S3_BUCKET_NAME}.s3.amazonaws.com`,
@@ -129,7 +114,12 @@ function ownBucketKey(raw: string): string | null {
     }
     const prefix = `${root.pathname.replace(/\/$/, "")}/`;
     if (url.host !== root.host || !url.pathname.startsWith(prefix)) continue;
-    const key = decodeURIComponent(url.pathname.slice(prefix.length));
+    let key: string;
+    try {
+      key = decodeURIComponent(url.pathname.slice(prefix.length));
+    } catch {
+      return null;
+    }
     if (!key || key.includes("..")) return null;
     return key;
   }
@@ -185,23 +175,19 @@ mediaRouter.post(
     limit: "25mb",
   }),
   asyncHandler(async (req, res) => {
-    const contentType = String(req.headers["content-type"] || "image/jpeg")
-      .split(";")[0]
-      .trim();
-    const isImage = contentType.startsWith("image/");
-    const isVideo = contentType === "video/mp4" || contentType === "video/quicktime";
-    const isPdf = contentType === "application/pdf";
-    if (!isImage && !isVideo && !isPdf && contentType !== "application/octet-stream") {
+    const contentType = resolveUploadType(
+      String(req.headers["content-type"] || "image/jpeg"),
+      typeof req.query.ext === "string" ? req.query.ext : undefined,
+    );
+    if (!contentType) {
       throw new AppError(400, "Content-Type must be an image, video, or PDF", "VALIDATION_ERROR");
     }
+    const isVideo = contentType.startsWith("video/");
 
     const folderRaw = String(req.query.folder || "listings");
     const folder =
       folderRaw === "profiles" ? "profiles" : folderRaw === "chats" ? "chats" : "listings";
-    const ext = normalizeExt(
-      typeof req.query.ext === "string" ? req.query.ext : undefined,
-      contentType,
-    );
+    const ext = extFor(contentType);
     const body = Buffer.isBuffer(req.body) ? req.body : Buffer.from([]);
     if (!body.length) {
       throw new AppError(400, "Empty upload body", "VALIDATION_ERROR");
@@ -233,8 +219,7 @@ mediaRouter.post(
         Bucket: env.AWS_S3_BUCKET_NAME,
         Key: key,
         Body: body,
-        ContentType:
-          isImage || isVideo || isPdf ? contentType : `image/${ext === "jpg" ? "jpeg" : ext}`,
+        ContentType: contentType,
       }),
     );
 
