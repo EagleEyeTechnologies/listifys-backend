@@ -8,6 +8,7 @@ import { initFcm, fcmReady } from "./modules/notifications/fcm.service.js";
 import { logger } from "./utils/logger.js";
 import { dispatchDueNotificationCampaigns } from "./modules/admin/admin.platform.service.js";
 import { purgeExpiredAccountDeletions } from "./modules/users/users.service.js";
+import { reconcileAllUserMarkets } from "./modules/users/userMarket.js";
 import { expireDuePremium } from "./modules/premium/premium.service.js";
 import { expireDueCampaigns } from "./modules/boost/boost.service.js";
 import mongoose from "mongoose";
@@ -41,6 +42,11 @@ process.on("unhandledRejection", (reason) => {
 
 async function main() {
   await connectMongo();
+  void reconcileAllUserMarkets().catch((err) => {
+    logger.warn("User market reconcile failed", {
+      err: err instanceof Error ? err.message : String(err),
+    });
+  });
   await connectRedis();
   await connectSearch();
   initFcm();

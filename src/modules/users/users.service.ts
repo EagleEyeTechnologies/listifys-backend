@@ -13,6 +13,7 @@ import {
   assertValidNationalPhone,
   displayEmail,
   isApplePrivateRelayEmail,
+  resolveAccountPhoneCode,
 } from "../../utils/phone.js";
 import { socialLinkError, type SocialField } from "../../utils/socialLinks.js";
 import { personNameSchema } from "../../utils/personName.js";
@@ -20,6 +21,8 @@ import {
   payoutProfileComplete,
   serializePayoutProfile,
 } from "../event-tickets/eventPayout.service.js";
+import { countryFromPlaceText } from "../../utils/market.js";
+import { syncUserMarket } from "./userMarket.js";
 
 function socialUrlField(field: SocialField, max: number) {
   return z
@@ -89,7 +92,13 @@ export function toMeUser(user: InstanceType<typeof User>) {
     slug: userPublicSlug(user),
     email: emailShown === "—" ? null : emailShown,
     phone: user.phone || null,
-    phoneCode: user.phoneCode || null,
+    phoneCode: user.phone
+      ? resolveAccountPhoneCode(
+          user.phoneCode,
+          user.countryCode,
+          countryFromPlaceText(user.location),
+        )
+      : user.phoneCode || null,
     name: user.name || "",
     avatar: absolutizeMediaUrl(user.avatar),
     banner: absolutizeMediaUrl(user.banner),
@@ -262,8 +271,12 @@ export async function updateMe(userId: string, input: z.infer<typeof updateMeSch
       (user as unknown as Record<string, unknown>)[key] = value;
     }
   }
+  const fromLocation = countryFromPlaceText(user.location);
+  if (fromLocation) user.countryCode = fromLocation;
   await user.save();
-  return toMeUser(user);
+  await syncUserMarket(user._id.toString());
+  const fresh = await User.findById(user._id);
+  return toMeUser(fresh || user);
 }
 
 export async function requestEmailChange(userId: string, emailRaw: string) {

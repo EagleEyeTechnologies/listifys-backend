@@ -8,6 +8,7 @@ import { User } from "../users/user.model.js";
 import { AppError } from "../../utils/AppError.js";
 import { absolutizeMediaUrl } from "../../utils/mediaUrl.js";
 import { displayEmail, formatPhoneDisplay, isSyntheticEmail } from "../../utils/phone.js";
+import { inferStoredUserMarket, reconcileAllUserMarkets } from "../users/userMarket.js";
 import { countOpenModerationReports } from "./admin.platform.service.js";
 import {
   payoutProfileComplete,
@@ -115,6 +116,7 @@ export const adminUsersQuerySchema = z.object({
 });
 
 export async function listAdminUsers(query: z.infer<typeof adminUsersQuerySchema>) {
+  await reconcileAllUserMarkets();
   const filter: Record<string, unknown> = {};
   if (query.market !== "all") filter.countryCode = query.market;
   if (query.status === "active") filter.isActive = true;
@@ -203,7 +205,7 @@ export async function listAdminUsers(query: z.infer<typeof adminUsersQuerySchema
       id: uid,
       name: u.name || "—",
       email: displayEmail(emailRaw),
-      phone: formatPhoneDisplay(u.phoneCode, u.phone),
+      phone: formatPhoneDisplay(u.phoneCode, u.phone, u.countryCode),
       verified: isOAuthVerified(u.providers as Array<{ provider?: string }> | undefined),
       premium: Boolean(u.sellerPremium?.isPremiumSeller),
       market: (u.countryCode || "IN") as "IN" | "US" | "CA",
@@ -297,15 +299,16 @@ export async function getAdminUser(id: string) {
     (user.location || "").trim() ||
     "—";
   const payoutProfile = serializePayoutProfile(user as InstanceType<typeof User>);
+  const market = await inferStoredUserMarket(user);
 
   return {
     id: uid,
     name: user.name || "—",
     email: displayEmail(emailRaw),
-    phone: formatPhoneDisplay(user.phoneCode, user.phone),
+    phone: formatPhoneDisplay(user.phoneCode, user.phone, user.countryCode),
     verified: isOAuthVerified(user.providers as Array<{ provider?: string }> | undefined),
     premium: Boolean(user.sellerPremium?.isPremiumSeller),
-    market: (user.countryCode || "IN") as "IN" | "US" | "CA",
+    market,
     location,
     listings: listingCount,
     status: user.isActive ? ("Active" as const) : ("Inactive" as const),
