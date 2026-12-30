@@ -7,12 +7,10 @@ import { User } from "../users/user.model.js";
 import { CATEGORY_SLUGS } from "../../types/domain.js";
 import { AppError } from "../../utils/AppError.js";
 import { distanceMiles, isUsablePoint, placeNameRegex } from "../../utils/geo.js";
+import { countryFromGeoPoint } from "../../utils/market.js";
+import { escapeRegex, keywordRegex } from "../../utils/keywordSearch.js";
 import { geocodeAddress } from "../places/places.service.js";
-import {
-  indexListing,
-  removeListingFromIndex,
-  searchListingIds,
-} from "../search/search.service.js";
+import { indexListing, removeListingFromIndex } from "../search/search.service.js";
 import { notifyFollowersOfNewListing } from "./listingFollowers.js";
 import { isMongoObjectId, listingSlugFrom } from "../../utils/slug.js";
 import { absolutizeMediaUrl } from "../../utils/mediaUrl.js";
@@ -26,6 +24,7 @@ import {
 import { computeInventory, syncEventInventory } from "../event-tickets/eventInventory.js";
 import { env } from "../../config/env.js";
 import { sanitizeListingExtras } from "./listingExtras.js";
+import { listingTitleError } from "../../utils/listingTitle.js";
 
 const LISTINGS_CACHE_VER = "listings:catalog-ver";
 const LISTINGS_CACHE_TTL = 90;
@@ -103,7 +102,15 @@ const mediaUrlSchema = z
   );
 
 export const createListingSchema = z.object({
-  title: z.string().trim().min(3).max(200),
+  title: z
+    .string()
+    .trim()
+    .min(3)
+    .max(200)
+    .superRefine((value, ctx) => {
+      const message = listingTitleError(value);
+      if (message) ctx.addIssue({ code: z.ZodIssueCode.custom, message });
+    }),
   description: z.string().trim().min(10).max(10000),
   category: z.enum(CATEGORY_SLUGS),
   subcategory: z.string().trim().max(120).optional(),
@@ -292,11 +299,13 @@ export async function createListing(
   const seller = await User.findById(sellerId);
   if (!seller) throw new AppError(401, "Seller not found", "UNAUTHORIZED");
   const extras = sanitizeListingExtras(input.category, input.extras);
-  assertEventFields({ category: input.category, extras }, countryCode);
 
   const id = new mongoose.Types.ObjectId();
   const slug = listingSlugFrom(input.title, id.toString());
   const coordinates = await resolveListingPoint(input, countryCode);
+  const pinCountry = countryFromGeoPoint(coordinates?.coordinates);
+  const listingCountry = pinCountry || countryCode;
+  assertEventFields({ category: input.category, extras }, listingCountry);
 
   const listing = await Listing.create({
     _id: id,
@@ -308,8 +317,8 @@ export async function createListing(
     subSubcategory: input.subSubcategory || "",
     intent: input.intent || "sale",
     price: input.price,
-    currency: currencyFor(countryCode),
-    countryCode,
+    currency: currencyFor(listingCountry),
+    countryCode: listingCountry,
     condition: input.condition || "",
     images: input.images || [],
     video: input.video || "",
@@ -321,6 +330,10 @@ export async function createListing(
     extras,
     coordinates,
   });
+  if (pinCountry && seller.countryCode !== pinCountry) {
+    seller.countryCode = pinCountry;
+    await seller.save();
+  }
   if (listing.category === "events") {
     await syncEventInventory(listing._id);
     const synced = await Listing.findById(listing._id);
@@ -534,6 +547,13 @@ export async function updateListing(
   }
   const staleCoordinates = placeChanged && !$set.coordinates;
 
+  const nextPoint = ($set.coordinates as { coordinates?: number[] } | undefined)?.coordinates;
+  const pinCountry = countryFromGeoPoint(nextPoint);
+  if (pinCountry && pinCountry !== listing.countryCode) {
+    $set.countryCode = pinCountry;
+    $set.currency = currencyFor(pinCountry);
+  }
+
   let updated = await Listing.findOneAndUpdate(
     { _id: listing._id, seller: sellerId, status: { $ne: "removed" } },
     staleCoordinates ? { $set, $unset: { coordinates: 1 } } : { $set },
@@ -716,10 +736,6 @@ export async function browseListings(
   return result;
 }
 
-function escapeRegex(value: string) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 /** Everyday words that sellers spell differently in titles and subcategories. */
 const KEYWORD_SYNONYMS: Record<string, string[]> = {
   tv: ["television"],
@@ -738,23 +754,12 @@ const KEYWORD_SYNONYMS: Record<string, string[]> = {
   notebook: ["laptop"],
 };
 
-/**
- * Short words ("tv") must start a word, or they match inside unrelated ones.
- * Longer words may have spaces or dashes between letters, so "blackshirt" finds "Black Shirt".
- */
-function keywordPattern(form: string) {
-  if (form.length <= 3) return `\\b${escapeRegex(form)}`;
-  return [...form].map(escapeRegex).join("[^a-z0-9]{0,3}");
-}
-
 /** Every word must match a title, description, category, place, color, or brand. */
 async function applyKeywordSearch(
   filter: Record<string, unknown>,
   q: string,
-  countryCode: "US" | "CA" | "IN",
+  _countryCode: "US" | "CA" | "IN",
 ) {
-  const indexed = await searchListingIds(q, countryCode);
-
   const tokens = q
     .split(/[^a-z0-9]+/i)
     .map((token) => token.trim())
@@ -762,13 +767,7 @@ async function applyKeywordSearch(
     .slice(0, 8);
   const words = tokens.length ? tokens : [q.slice(0, 40)];
   const clauses = words.map((word) => {
-    const lower = word.toLowerCase();
-    const forms = [lower];
-    if (lower.length > 3 && lower.endsWith("s") && !lower.endsWith("ss")) {
-      forms.push(lower.slice(0, -1));
-    }
-    for (const form of [...forms]) forms.push(...(KEYWORD_SYNONYMS[form] || []));
-    const rx = new RegExp([...new Set(forms)].map(keywordPattern).join("|"), "i");
+    const rx = keywordRegex(word, KEYWORD_SYNONYMS);
     return {
       $or: [
         { title: rx },
@@ -795,28 +794,9 @@ async function applyKeywordSearch(
     };
   });
   const existing = Array.isArray(filter.$and) ? filter.$and : [];
-  if (indexed && indexed.length) {
-    filter.$and = [...existing, { $or: [{ _id: { $in: indexed } }, { $and: clauses }] }];
-    return;
-  }
+  // Mongo word matching is the source of truth. Meilisearch prefix hits made
+  // "cat" return "catering" ads.
   filter.$and = [...existing, ...clauses];
-}
-
-const SALARY_PERIOD_FACTOR: Record<string, number> = {
-  hour: 2080,
-  day: 260,
-  week: 52,
-  month: 12,
-  year: 1,
-};
-
-function salaryPeriodFactor(raw: unknown) {
-  const text = String(raw || "").toLowerCase();
-  if (/\b(month|monthly|mo|pm)\b/.test(text)) return SALARY_PERIOD_FACTOR.month!;
-  if (/\b(week|weekly|wk)\b/.test(text)) return SALARY_PERIOD_FACTOR.week!;
-  if (/\b(day|daily)\b/.test(text)) return SALARY_PERIOD_FACTOR.day!;
-  if (/\b(hour|hourly|hr)\b/.test(text)) return SALARY_PERIOD_FACTOR.hour!;
-  return 1;
 }
 
 function positiveAmount(raw: unknown) {
@@ -824,9 +804,15 @@ function positiveAmount(raw: unknown) {
   return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
+function displayedSaleAmount(price: number, extras: Record<string, unknown>) {
+  const n = Number(extras.discountPercent);
+  if (!Number.isFinite(n) || n <= 0 || n >= 100) return price;
+  return Math.max(0, Math.round((price * (100 - Math.round(n))) / 100));
+}
+
 /**
- * Lowest and highest amount a listing asks for or pays. Salaries are yearly so monthly
- * and yearly pay compare fairly; events span their ticket prices. `null` = no price given.
+ * Lowest and highest amount printed on the listing card. Job salaries stay as the
+ * displayed numbers; events span their ticket prices. `null` = no price given.
  */
 function listingPriceRange(row: {
   category?: string;
@@ -838,7 +824,6 @@ function listingPriceRange(row: {
   if (row.category === "jobs") {
     const job = (extras.job || {}) as Record<string, unknown>;
     const label = String(job.salaryLabel || "").replace(/,/g, "");
-    const factor = salaryPeriodFactor(job.salaryPeriod || label);
     let low = positiveAmount(job.salaryMin);
     let high = positiveAmount(job.salaryMax);
     if (!low && !high) {
@@ -849,7 +834,7 @@ function listingPriceRange(row: {
     low = low || high;
     high = high || low;
     if (!low) return null;
-    return { min: Math.min(low, high) * factor, max: Math.max(low, high) * factor };
+    return { min: Math.min(low, high), max: Math.max(low, high) };
   }
   const event = (extras.event || {}) as { tickets?: { price?: unknown }[] };
   const tiers = (Array.isArray(event.tickets) ? event.tickets : [])
@@ -858,13 +843,13 @@ function listingPriceRange(row: {
   if (row.category === "events" && tiers.length) {
     return { min: Math.min(...tiers), max: Math.max(...tiers) };
   }
-  return { min: price, max: price };
+  const amount = displayedSaleAmount(price, extras);
+  return { min: amount, max: amount };
 }
 
 /**
- * Price sorts can't use the stored `price` alone: job salaries are ranges paid per month
- * or per year. Low to high orders by the bottom of each range, high to low by the top,
- * and listings without a price go last.
+ * Price sorts use the amount printed on the card. Low to high orders by the bottom of
+ * each range, high to low by the top, and listings without a price go last.
  */
 async function findPageByPriceRange(
   filter: Record<string, unknown>,
@@ -873,7 +858,7 @@ async function findPageByPriceRange(
   limit: number,
 ) {
   const candidates = await Listing.find(filter)
-    .select("_id category price createdAt extras.job extras.event.tickets")
+    .select("_id category price createdAt extras.job extras.event.tickets extras.discountPercent")
     .lean();
   const ranked = candidates
     .map((row) => ({

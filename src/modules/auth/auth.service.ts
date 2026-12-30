@@ -26,8 +26,11 @@ import {
   isApplePrivateRelayEmail,
   needsPublicEmail,
   normalizePhoneParts,
+  resolveAccountPhoneCode,
 } from "../../utils/phone.js";
 import type { CountryCode } from "../../types/domain.js";
+import { countryFromPhoneCode } from "../../utils/market.js";
+import { syncUserMarket } from "../users/userMarket.js";
 import {
   verifyAppleIdentityToken,
   verifyGoogleAccessToken,
@@ -117,7 +120,9 @@ function publicUser(user: {
     id: user._id.toString(),
     email: emailShown === "—" ? null : emailShown,
     phone: user.phone || null,
-    phoneCode: user.phoneCode || null,
+    phoneCode: user.phone
+      ? resolveAccountPhoneCode(user.phoneCode, user.countryCode)
+      : user.phoneCode || null,
     name: user.name || "",
     avatar: absolutizeMediaUrl(user.avatar),
     countryCode: user.countryCode || "IN",
@@ -168,13 +173,15 @@ export async function registerWithEmail(input: z.infer<typeof emailRegisterSchem
     assertActive(existing);
     existing.passwordHash = passwordHash;
     if (input.name && !existing.name) existing.name = input.name;
-    if (input.countryCode) existing.countryCode = input.countryCode;
+    if (input.countryCode && !existing.location) existing.countryCode = input.countryCode;
     if (!existing.providers?.some((p) => p.provider === "email")) {
       existing.providers.push({ provider: "email", providerId: email });
     }
     await existing.save();
+    await syncUserMarket(existing._id.toString());
     const tokens = await tokensFor(existing._id.toString());
-    return { user: publicUser(existing), ...tokens };
+    const fresh = await User.findById(existing._id);
+    return { user: publicUser(fresh || existing), ...tokens };
   }
 
   const user = await User.create({
@@ -216,8 +223,10 @@ export async function loginWithEmail(input: z.infer<typeof emailLoginSchema>) {
   if (!ok) {
     throw new AppError(401, "Invalid email or password", "INVALID_CREDENTIALS");
   }
+  await syncUserMarket(user._id.toString());
+  const fresh = await User.findById(user._id);
   const tokens = await tokensFor(user._id.toString());
-  return { user: publicUser(user), ...tokens };
+  return { user: publicUser(fresh || user), ...tokens };
 }
 
 /** Request OTP for password reset (email only). */
@@ -292,20 +301,31 @@ export async function verifyEmailOtp(input: z.infer<typeof emailVerifySchema>) {
     assertActive(user);
     user.providers.push({ provider: "email", providerId: email });
     if (input.name && !user.name) user.name = input.name;
-    if (input.countryCode) user.countryCode = input.countryCode;
     await user.save();
   }
   assertActive(user);
 
+  await syncUserMarket(user._id.toString());
+  const fresh = await User.findById(user._id);
   const tokens = await tokensFor(user._id.toString());
-  return { user: publicUser(user), ...tokens };
+  return { user: publicUser(fresh || user), ...tokens };
 }
 
 async function findUserByPhone(phoneCode: string, phone: string) {
   const parts = normalizePhoneParts(phoneCode, phone);
   const code = parts.phoneCode || phoneCode;
   const national = parts.phone || phone;
-  return User.findOne({ phone: national, phoneCode: code });
+  const exact = await User.findOne({ phone: national, phoneCode: code });
+  if (exact) return exact;
+  // Older US/CA signups stored the India default +91 for the same national number.
+  if (code === "+1") {
+    return User.findOne({
+      phone: national,
+      phoneCode: "+91",
+      countryCode: { $in: ["US", "CA"] },
+    });
+  }
+  return null;
 }
 
 function phoneNotRegistered() {
@@ -387,7 +407,8 @@ export async function verifyPhoneOtp(input: z.infer<typeof phoneVerifySchema>) {
       phone,
       phoneCode,
       name: input.name || `User ${phone.slice(-4)}`,
-      countryCode: input.countryCode || "IN",
+      countryCode:
+        input.countryCode || (phoneCode === "+1" ? "US" : countryFromPhoneCode(phoneCode) || "IN"),
       providers: [{ provider: "phone", providerId: `${phoneCode}:${phone}` }],
     });
   } else {
@@ -401,12 +422,13 @@ export async function verifyPhoneOtp(input: z.infer<typeof phoneVerifySchema>) {
     user.phone = phone;
     user.phoneCode = phoneCode;
     if (input.name && !user.name) user.name = input.name;
-    if (input.countryCode) user.countryCode = input.countryCode;
     await user.save();
   }
 
+  await syncUserMarket(user._id.toString());
+  const fresh = await User.findById(user._id);
   const tokens = await tokensFor(user._id.toString());
-  return { user: publicUser(user), ...tokens };
+  return { user: publicUser(fresh || user), ...tokens };
 }
 
 export async function refreshSession(refreshToken: string) {
@@ -490,7 +512,6 @@ export async function socialLogin(
       }
       if (identity.picture && !user.avatar) user.avatar = identity.picture;
       if (identity.name && !user.name) user.name = identity.name;
-      if (input.countryCode) user.countryCode = input.countryCode;
       if (!user.email) user.email = email;
       await user.save();
     } else {
@@ -503,8 +524,10 @@ export async function socialLogin(
       });
     }
 
+    await syncUserMarket(user._id.toString());
+    const fresh = await User.findById(user._id);
     const tokens = await tokensFor(user._id.toString());
-    return { user: publicUser(user), ...tokens };
+    return { user: publicUser(fresh || user), ...tokens };
   }
 
   if (!input.idToken) {
@@ -543,7 +566,6 @@ export async function socialLogin(
       user.name = displayName;
     }
     if (appleEmail && !user.email) user.email = appleEmail;
-    if (input.countryCode) user.countryCode = input.countryCode;
     await user.save();
   } else {
     // Only an email Apple itself vouches for is trusted (public or Hide My Email relay).
@@ -557,11 +579,13 @@ export async function socialLogin(
     });
   }
 
+  await syncUserMarket(user._id.toString());
+  const fresh = (await User.findById(user._id)) || user;
   const tokens = await tokensFor(user._id.toString());
   return {
-    user: publicUser(user),
+    user: publicUser(fresh),
     ...tokens,
-    needsEmail: needsPublicEmail(user.email),
-    isPrivateEmail: isApplePrivateRelayEmail(user.email),
+    needsEmail: needsPublicEmail(fresh.email),
+    isPrivateEmail: isApplePrivateRelayEmail(fresh.email),
   };
 }

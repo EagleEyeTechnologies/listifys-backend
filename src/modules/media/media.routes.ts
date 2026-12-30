@@ -1,4 +1,4 @@
-import { GetObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { GetObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3";
 import express, { Router } from "express";
 import { z } from "zod";
 import { randomUUID } from "crypto";
@@ -6,7 +6,7 @@ import { env } from "../../config/env.js";
 import { asyncHandler } from "../../utils/asyncHandler.js";
 import { requireAuth } from "../../middleware/auth.js";
 import { AppError } from "../../utils/AppError.js";
-import { s3Configured } from "./s3.js";
+import { ownBucketKey, s3Client, s3Configured } from "./s3.js";
 import { absolutizeMediaUrl, mediaBaseUrl } from "../../utils/mediaUrl.js";
 
 export const mediaRouter = Router();
@@ -71,16 +71,6 @@ function resolveUploadType(rawType: string, rawExt?: string): string | null {
 
 export { s3Configured };
 
-function s3Client() {
-  return new S3Client({
-    region: env.AWS_REGION,
-    credentials: {
-      accessKeyId: env.AWS_ACCESS_KEY_ID!,
-      secretAccessKey: env.AWS_SECRET_ACCESS_KEY!,
-    },
-  });
-}
-
 function publicUrlForKey(key: string) {
   const base = mediaBaseUrl();
   if (base) return `${base}/${key}`;
@@ -89,41 +79,6 @@ function publicUrlForKey(key: string) {
 
 function extFor(contentType: string) {
   return ALLOWED_UPLOAD_TYPES[contentType] || "jpg";
-}
-
-/** S3 key for a URL inside our own bucket; anything else is refused. */
-function ownBucketKey(raw: string): string | null {
-  let url: URL;
-  try {
-    url = new URL(raw);
-  } catch {
-    return null;
-  }
-  const bases = [
-    env.AWS_CLOUDFRONT_URL,
-    env.AWS_S3_BUCKET_URL,
-    `https://${env.AWS_S3_BUCKET_NAME}.s3.${env.AWS_REGION}.amazonaws.com`,
-    `https://${env.AWS_S3_BUCKET_NAME}.s3.amazonaws.com`,
-  ].filter((base): base is string => Boolean(base));
-  for (const base of bases) {
-    let root: URL;
-    try {
-      root = new URL(base);
-    } catch {
-      continue;
-    }
-    const prefix = `${root.pathname.replace(/\/$/, "")}/`;
-    if (url.host !== root.host || !url.pathname.startsWith(prefix)) continue;
-    let key: string;
-    try {
-      key = decodeURIComponent(url.pathname.slice(prefix.length));
-    } catch {
-      return null;
-    }
-    if (!key || key.includes("..")) return null;
-    return key;
-  }
-  return null;
 }
 
 const imageProxySchema = z.object({ url: z.string().min(8).max(2000) });

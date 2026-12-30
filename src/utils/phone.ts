@@ -154,17 +154,51 @@ export function normalizePhoneParts(
     digits = digits.slice(-10);
   }
 
-  if (!code) code = "+91";
+  if (!code) code = "";
 
   return { phoneCode: code, phone: digits };
 }
 
-/** Display as `+91 9347190965` (space after dial code). */
-export function formatPhoneDisplay(phoneCode?: string | null, phone?: string | null): string {
-  const parts = normalizePhoneParts(phoneCode, phone);
-  if (!parts.phone && !parts.phoneCode) return "—";
-  if (!parts.phone) return parts.phoneCode || "—";
-  return `${parts.phoneCode} ${parts.phone}`.trim();
+export function phoneCodeForCountry(countryCode?: string | null): string {
+  const country = String(countryCode || "")
+    .trim()
+    .toUpperCase();
+  if (country === "US" || country === "CA") return "+1";
+  if (country === "IN") return "+91";
+  return "";
+}
+
+/**
+ * Dial code shown on the account. Missing codes follow the account market.
+ * US/CA accounts that still carry the old +91 signup default display +1.
+ */
+export function resolveAccountPhoneCode(
+  phoneCode?: string | null,
+  countryCode?: string | null,
+  locationCountry?: string | null,
+): string | null {
+  const raw = String(phoneCode || "").trim();
+  const stored = raw ? (raw.startsWith("+") ? raw : `+${stripPhoneDigits(raw)}`) : "";
+  const accountCountry =
+    countryCode === "US" || countryCode === "CA" ? countryCode : locationCountry || countryCode;
+  const market = phoneCodeForCountry(accountCountry);
+  if (!stored) return market || null;
+  if (market === "+1" && stored === "+91") return "+1";
+  return stored;
+}
+
+/** Display as `+1 9195550100` (space after dial code). */
+export function formatPhoneDisplay(
+  phoneCode?: string | null,
+  phone?: string | null,
+  countryCode?: string | null,
+): string {
+  const resolved = resolveAccountPhoneCode(phoneCode, countryCode);
+  const parts = normalizePhoneParts(resolved || phoneCode, phone);
+  const code = resolved || parts.phoneCode;
+  if (!parts.phone && !code) return "—";
+  if (!parts.phone) return code || "—";
+  return `${code} ${parts.phone}`.trim();
 }
 
 /** Legacy / placeholder emails created for phone-only accounts — not real inboxes. */
